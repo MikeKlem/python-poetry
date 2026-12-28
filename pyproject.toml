@@ -61,7 +61,7 @@ dev = [
     "pre-commit>=2.10",
 ]
 test = [
-    "coverage>=7.2.0",
+    "coverage>=7.18.1",
     # test_clone_with_lfs_files relies on being able to use
     # locally cloned LFS stores, which requires dulwich>=1.2.1
     "dulwich>=1.2.1",
@@ -70,11 +70,11 @@ test = [
     "pytest>=9.0",
     "pytest-cov>=4.0",
     "pytest-mock>=3.9",
-    "pytest-randomly>=3.12",
-    "pytest-xdist[psutil]>=3.1",
+    "pytest-randomly>=5.1.0",
+    "pytest-xdist[psutil]>=3.9.0",
 ]
 typing = [
-    "mypy>=1.8.0",
+    "mypy>=2.5.0",
     "types-requests>=2.28.8",
 ]
 github-actions = [

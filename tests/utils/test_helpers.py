@@ -377,14 +377,40 @@ def test_extractall_sdist_no_symlink_path_traversal_via_directory_symlink(
         # tarfile.OutsideDestinationError does not exist
         exception = ValueError
 
-    # Filters may reject the path or normalize it inside dest.
+    # Positive confirmation: filters may reject the path or normalize it inside
+    # dest. A rejection must not leave the member behind, and a successful
+    # extraction must stay inside dest.
     try:
         extractall(source=archive, dest=dest, zip=False)
     except exception:
-        pass
+        assert not (dest / "traversal.txt").exists()
     else:
         assert (dest / "traversal.txt").read_bytes() == data
 
+    assert not (tmp_path / "traversal.txt").exists()
+
+    # Negative confirmation: dir/../../traversal.txt resolves outside dest, so
+    # extraction must always be rejected and must not write outside dest.
+    escape_root = tmp_path / "escape"
+    escape_root.mkdir()
+    escape_archive = escape_root / "escape.tar.gz"
+    escape_dest = escape_root / "dest"
+    escape_dest.mkdir()
+    with tarfile.open(escape_archive, "w:gz") as tar:
+        symlink = tarfile.TarInfo("dir")
+        symlink.type = tarfile.SYMTYPE
+        symlink.linkname = "."
+        tar.addfile(symlink)
+
+        regular = tarfile.TarInfo("dir/../../traversal.txt")
+        regular.size = len(data)
+        tar.addfile(regular, io.BytesIO(data))
+
+    with pytest.raises(exception):
+        extractall(source=escape_archive, dest=escape_dest, zip=False)
+
+    assert not (escape_dest / "traversal.txt").exists()
+    assert not (escape_root / "traversal.txt").exists()
     assert not (tmp_path / "traversal.txt").exists()
 
 

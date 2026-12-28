@@ -85,6 +85,7 @@ jobs:
             --branch=pr-${{ github.event.pull_request.number }}
             --commit-hash=${{ github.event.pull_request.head.sha }}
 
+      - uses: amondnet/vercel-action@de09aeac2ace6599ec9b11ef87558759a496bac4 # v42.3.0
       - name: Comment Preview URL
         uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # v3.0.5
         with:

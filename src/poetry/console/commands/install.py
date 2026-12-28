@@ -11,6 +11,7 @@ from poetry.plugins.plugin_manager import PluginManager
 
 if TYPE_CHECKING:
     from cleo.io.inputs.option import Option
+    from packaging.utils import NormalizedName
 
 
 class InstallCommand(InstallerCommand):
@@ -23,7 +24,7 @@ class InstallCommand(InstallerCommand):
             "sync",
             None,
             "Synchronize the environment with the locked packages and the specified"
-            " groups.",
+            " groups. (<warning>Deprecated</warning>)",
         ),
         option(
             "no-root", None, "Do not install the root package (the current project)."
@@ -53,6 +54,13 @@ class InstallCommand(InstallerCommand):
         option("all-groups", None, "Install dependencies from all groups."),
         option("only-root", None, "Exclude all dependencies."),
         option(
+            "only-plugins",
+            None,
+            "Install only the plugins the project requires"
+            " (<comment>tool.poetry.requires-plugins</>), not its dependencies"
+            " or the project itself.",
+        ),
+        option(
             "compile",
             None,
             "Compile Python source files to bytecode.",
@@ -73,6 +81,11 @@ dependencies and not including the current project, run the command with the
 
 <info> poetry install --no-root</info>
 
+To install only the plugins the project requires, for example so that they are
+available to <info>poetry export</info> or <info>poetry build</info>, use the <info>--only-plugins</info> option:
+
+<info> poetry install --only-plugins</info>
+
 If you want to use Poetry only for dependency management but not for packaging,
 you can set the "package-mode" to false in your pyproject.toml file.
 """
@@ -83,18 +96,53 @@ you can set the "package-mode" to false in your pyproject.toml file.
     ]
 
     @property
-    def activated_groups(self) -> set[str]:
+    def activated_groups(self) -> set[NormalizedName]:
         if self.option("only-root"):
             return set()
         else:
             return super().activated_groups
+
+    @property
+    def _alternative_sync_command(self) -> str:
+        return "poetry sync"
+
+    @property
+    def _with_synchronization(self) -> bool:
+        with_synchronization = self.option("sync")
+        if with_synchronization:
+            self.line_error(
+                "<warning>The `<fg=yellow;options=bold>--sync</>` option is"
+                " deprecated and slated for removal, use the"
+                f" `<fg=yellow;options=bold>{self._alternative_sync_command}</>`"
+                " command instead.</warning>"
+            )
+        return bool(with_synchronization)
 
     def handle(self) -> int:
         from poetry.core.masonry.utils.module import ModuleOrPackageNotFoundError
 
         from poetry.masonry.builders.editable import EditableBuilder
 
-        PluginManager.ensure_project_plugins(self.poetry, self.io)
+        if self.option("only-plugins"):
+            if self.option("no-plugins"):
+                self.line_error(
+                    "<error>You cannot specify `<fg=yellow;options=bold>--no-plugins</>`"
+                    " when using `<fg=yellow;options=bold>--only-plugins</>`.</error>"
+                )
+                return 1
+
+            if self.option("dry-run"):
+                self.line_error(
+                    "<error>You cannot specify `<fg=yellow;options=bold>--dry-run</>`"
+                    " when using `<fg=yellow;options=bold>--only-plugins</>`.</error>"
+                )
+                return 1
+
+            PluginManager.ensure_project_plugins(self.poetry, self.io, verbose=True)
+            return 0
+
+        if not self.option("no-plugins"):
+            PluginManager.ensure_project_plugins(self.poetry, self.io)
 
         if self.option("extras") and self.option("all-extras"):
             self.line_error(
@@ -105,7 +153,7 @@ you can set the "package-mode" to false in your pyproject.toml file.
             return 1
 
         if self.option("only-root") and any(
-            self.option(key) for key in {"with", "without", "only", "all-groups"}
+            self.option(key) for key in ("with", "without", "only", "all-groups")
         ):
             self.line_error(
                 "<error>The `<fg=yellow;options=bold>--with</>`,"
@@ -146,12 +194,10 @@ you can set the "package-mode" to false in your pyproject.toml file.
 
         self.installer.extras(extras)
 
-        with_synchronization = self.option("sync")
-
         self.installer.only_groups(self.activated_groups)
         self.installer.skip_directory(self.option("no-directory"))
         self.installer.dry_run(self.option("dry-run"))
-        self.installer.requires_synchronization(with_synchronization)
+        self.installer.requires_synchronization(self._with_synchronization)
         self.installer.executor.enable_bytecode_compilation(self.option("compile"))
         self.installer.verbose(self.io.is_verbose())
 
@@ -192,7 +238,7 @@ you can set the "package-mode" to false in your pyproject.toml file.
             # No need for an editable install in this case.
             self.line("")
             self.line_error(
-                f"Warning: The current project could not be installed: {e}\n"
+                f"Error: The current project could not be installed: {e}\n"
                 "If you do not want to install the current project"
                 " use <c1>--no-root</c1>.\n"
                 "If you want to use Poetry only for dependency management"

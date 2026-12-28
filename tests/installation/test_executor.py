@@ -10,7 +10,6 @@ from pathlib import Path
 from subprocess import CalledProcessError
 from typing import TYPE_CHECKING
 from typing import Any
-from typing import Callable
 
 import pytest
 
@@ -19,7 +18,10 @@ from build import ProjectBuilder
 from cleo.formatters.style import Style
 from cleo.io.buffered_io import BufferedIO
 from cleo.io.outputs.output import Verbosity
+from packaging.utils import canonicalize_name
+from poetry.core.packages.dependency import Dependency
 from poetry.core.packages.package import Package
+from poetry.core.packages.utils.link import Link
 from poetry.core.packages.utils.utils import path_to_url
 
 from poetry.factory import Factory
@@ -36,8 +38,12 @@ from poetry.vcs.git.backend import Git
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Iterator
+    from collections.abc import Mapping
+    from collections.abc import Sequence
 
+    from poetry.core.packages.package import PackageFile
     from pytest_mock import MockerFixture
 
     from poetry.config.config import Config
@@ -50,6 +56,7 @@ if TYPE_CHECKING:
 class Chef(BaseChef):
     _directory_wheels: list[Path] | None = None
     _sdist_wheels: list[Path] | None = None
+    _use_sdist = False
 
     def set_directory_wheel(self, wheels: Path | list[Path]) -> None:
         if not isinstance(wheels, list):
@@ -63,18 +70,39 @@ class Chef(BaseChef):
 
         self._sdist_wheels = wheels
 
-    def _prepare_sdist(self, archive: Path, destination: Path | None = None) -> Path:
+    def _prepare_sdist(
+        self,
+        archive: Path,
+        destination: Path | None = None,
+        config_settings: Mapping[str, str | Sequence[str]] | None = None,
+        build_constraints: list[Dependency] | None = None,
+    ) -> Path:
         if self._sdist_wheels is not None:
+            self._use_sdist = True
+
+        return super()._prepare_sdist(
+            archive,
+            destination,
+            config_settings=config_settings,
+            build_constraints=build_constraints,
+        )
+
+    def _prepare(
+        self,
+        directory: Path,
+        destination: Path,
+        *,
+        editable: bool = False,
+        config_settings: Mapping[str, str | Sequence[str]] | None = None,
+        build_constraints: list[Dependency] | None = None,
+    ) -> Path:
+        if self._use_sdist and self._sdist_wheels is not None:
+            self._use_sdist = False
             wheel = self._sdist_wheels.pop(0)
             self._sdist_wheels.append(wheel)
 
             return wheel
 
-        return super()._prepare_sdist(archive)
-
-    def _prepare(
-        self, directory: Path, destination: Path, *, editable: bool = False
-    ) -> Path:
         if self._directory_wheels is not None:
             wheel = self._directory_wheels.pop(0)
             self._directory_wheels.append(wheel)
@@ -84,7 +112,13 @@ class Chef(BaseChef):
             shutil.copyfile(wheel, dst_wheel)
             return dst_wheel
 
-        return super()._prepare(directory, destination, editable=editable)
+        return super()._prepare(
+            directory,
+            destination,
+            editable=editable,
+            config_settings=config_settings,
+            build_constraints=build_constraints,
+        )
 
 
 @pytest.fixture
@@ -130,6 +164,13 @@ def pool(pypi_repository: PyPiRepository) -> RepositoryPool:
     pool.add_repository(pypi_repository)
 
     return pool
+
+
+@pytest.fixture
+def executor(
+    env: MockEnv, pool: RepositoryPool, config: Config, io: BufferedIO
+) -> Executor:
+    return Executor(env, pool, config, io)
 
 
 @pytest.fixture
@@ -241,10 +282,178 @@ Package operations: 4 installs, 2 updates, 1 removal
     assert return_code == 0
 
     assert prepare_spy.call_count == 2
-    assert prepare_spy.call_args_list == [
-        mocker.call(chef, mocker.ANY, destination=mocker.ANY, editable=False),
-        mocker.call(chef, mocker.ANY, destination=mocker.ANY, editable=True),
-    ]
+    assert {
+        args.args[1].name.split("-")[0]: args.kwargs.get("editable")
+        for args in prepare_spy.call_args_list
+    } == {"simple_project": False, "demo": True}
+
+
+@pytest.mark.parametrize("source_type", ["git", "file", "url"])
+def test_execute_build_config_settings_passed(
+    mocker: MockerFixture,
+    config: Config,
+    pool: RepositoryPool,
+    io: BufferedIO,
+    tmp_path: Path,
+    env: MockEnv,
+    copy_wheel: Callable[[], Path],
+    fixture_dir: FixtureDirGetter,
+    source_type: str,
+) -> None:
+    wheel_install = mocker.patch.object(WheelInstaller, "install")
+
+    config_settings_demo = {"CC": "gcc", "--build-option": ["--one", "--two"]}
+
+    config.merge(
+        {
+            "cache-dir": str(tmp_path),
+            "installer": {"build-config-settings": {"demo": config_settings_demo}},
+        }
+    )
+    artifact_cache = ArtifactCache(cache_dir=config.artifacts_cache_directory)
+
+    prepare_spy = mocker.spy(Chef, "_prepare")
+    chef = Chef(artifact_cache, env, Factory.create_pool(config))
+    chef.set_directory_wheel([copy_wheel(), copy_wheel()])
+    chef.set_sdist_wheel(copy_wheel())
+
+    executor = Executor(env, pool, config, io)
+    executor._chef = chef
+
+    directory_package = Package(
+        "simple-project",
+        "1.2.3",
+        source_type="directory",
+        source_url=fixture_dir("simple_project").resolve().as_posix(),
+    )
+
+    if source_type == "git":
+        ref = "master"
+        demo_package = Package(
+            "demo",
+            "0.1.0",
+            source_type="git",
+            source_reference=ref,
+            source_url="https://github.com/demo/demo.git",
+        )
+        version_info = ref
+    elif source_type == "file":
+        url = (fixture_dir("distributions") / "demo-0.1.0.tar.gz").resolve().as_posix()
+        demo_package = Package("demo", "0.1.0", source_type="file", source_url=url)
+        version_info = url
+    elif source_type == "url":
+        url = "https://files.pythonhosted.org/demo-0.1.0.tar.gz"
+        demo_package = Package("demo", "0.1.0", source_type="url", source_url=url)
+        version_info = url
+    else:
+        raise ValueError
+
+    return_code = executor.execute(
+        [
+            Install(directory_package),
+            Install(demo_package),
+        ]
+    )
+
+    expected = f"""
+Package operations: 2 installs, 0 updates, 0 removals
+
+  - Installing simple-project (1.2.3 {directory_package.source_url})
+  - Installing demo (0.1.0 {version_info})
+"""
+
+    expected_lines = set(expected.splitlines())
+    output_lines = set(io.fetch_output().splitlines())
+    assert output_lines == expected_lines
+    assert wheel_install.call_count == 2
+    assert return_code == 0
+
+    assert prepare_spy.call_count == 2
+    assert {
+        args.args[1].name.split("-")[0]: args.kwargs.get("config_settings")
+        for args in prepare_spy.call_args_list
+    } == {"simple_project": None, "demo": config_settings_demo}
+
+
+@pytest.mark.parametrize("source_type", ["git", "file"])
+def test_execute_build_constraints_passed(
+    mocker: MockerFixture,
+    config: Config,
+    pool: RepositoryPool,
+    io: BufferedIO,
+    tmp_path: Path,
+    env: MockEnv,
+    copy_wheel: Callable[[], Path],
+    fixture_dir: FixtureDirGetter,
+    source_type: str,
+) -> None:
+    wheel_install = mocker.patch.object(WheelInstaller, "install")
+
+    artifact_cache = ArtifactCache(cache_dir=config.artifacts_cache_directory)
+
+    prepare_spy = mocker.spy(Chef, "_prepare")
+    chef = Chef(artifact_cache, env, Factory.create_pool(config))
+    chef.set_directory_wheel([copy_wheel(), copy_wheel()])
+    chef.set_sdist_wheel(copy_wheel())
+
+    build_constraints_demo = [Dependency("setuptools", "<75")]
+    build_constraints = {canonicalize_name("demo"): build_constraints_demo}
+    executor = Executor(env, pool, config, io, build_constraints=build_constraints)
+    executor._chef = chef
+
+    directory_package = Package(
+        "simple-project",
+        "1.2.3",
+        source_type="directory",
+        source_url=fixture_dir("simple_project").resolve().as_posix(),
+    )
+
+    if source_type == "git":
+        ref = "master"
+        demo_package = Package(
+            "demo",
+            "0.1.0",
+            source_type="git",
+            source_reference=ref,
+            source_url="https://github.com/demo/demo.git",
+        )
+        version_info = ref
+    elif source_type == "file":
+        url = (fixture_dir("distributions") / "demo-0.1.0.tar.gz").resolve().as_posix()
+        demo_package = Package("demo", "0.1.0", source_type="file", source_url=url)
+        version_info = url
+    elif source_type == "url":
+        url = "https://files.pythonhosted.org/demo-0.1.0.tar.gz"
+        demo_package = Package("demo", "0.1.0", source_type="url", source_url=url)
+        version_info = url
+    else:
+        raise ValueError
+
+    return_code = executor.execute(
+        [
+            Install(directory_package),
+            Install(demo_package),
+        ]
+    )
+
+    expected = f"""
+Package operations: 2 installs, 0 updates, 0 removals
+
+  - Installing simple-project (1.2.3 {directory_package.source_url})
+  - Installing demo (0.1.0 {version_info})
+"""
+
+    expected_lines = set(expected.splitlines())
+    output_lines = set(io.fetch_output().splitlines())
+    assert output_lines == expected_lines
+    assert wheel_install.call_count == 2
+    assert return_code == 0
+
+    assert prepare_spy.call_count == 2
+    assert {
+        args.args[1].name.split("-")[0]: args.kwargs.get("build_constraints")
+        for args in prepare_spy.call_args_list
+    } == {"simple_project": None, "demo": build_constraints_demo}
 
 
 @pytest.mark.parametrize(
@@ -550,7 +759,7 @@ def test_executor_should_delete_incomplete_downloads(
 
     def download_fail(*_: Any) -> None:
         cached_archive.touch()  # broken archive
-        raise Exception("Download error")
+        raise Exception("Download error")  # noqa: TRY002
 
     mocker.patch(
         "poetry.installation.executor.Executor._download_archive",
@@ -583,6 +792,7 @@ def verify_installed_distribution(
 
     distribution = distributions[0]
     metadata = distribution.metadata
+    assert metadata
     assert metadata["Name"] == package.name
     assert metadata["Version"] == package.version.text
 
@@ -745,6 +955,34 @@ def test_executor_should_write_pep610_url_references_for_directories(
         tmp_venv, package, {"dir_info": {}, "url": url.as_uri()}
     )
     assert not prepare_spy.spy_return.exists(), "archive not cleaned up"
+
+
+def test_executor_should_create_pep610_url_reference_for_relative_directory(
+    tmp_path: Path, executor: Executor
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+
+    package = Package("demo", "0.1.2", source_type="directory", source_url="source")
+
+    assert executor._create_directory_url_reference(package) == {
+        "dir_info": {},
+        "url": source.as_uri(),
+    }
+
+
+def test_executor_should_create_pep610_url_reference_for_relative_file(
+    tmp_path: Path, executor: Executor
+) -> None:
+    source = tmp_path / "source.tar.gz"
+    source.write_bytes(b"archive")
+
+    package = Package("demo", "0.1.2", source_type="file", source_url="source.tar.gz")
+
+    assert executor._create_file_url_reference(package) == {
+        "archive_info": {},
+        "url": source.as_uri(),
+    }
 
 
 def test_executor_should_write_pep610_url_references_for_editable_directories(
@@ -939,6 +1177,49 @@ def test_executor_should_write_pep610_url_references_for_non_wheel_urls(
         download_spy.assert_not_called()
 
 
+@pytest.mark.parametrize("source_type", ["url", None])
+def test_executor_verifies_sdist_hash_before_building(
+    tmp_venv: VirtualEnv,
+    pool: RepositoryPool,
+    config: Config,
+    io: BufferedIO,
+    mocker: MockerFixture,
+    fixture_dir: FixtureDirGetter,
+    source_type: str | None,
+) -> None:
+    """Building an sdist runs code from it, so an archive that does not match
+    the lock file must be rejected before the build starts.
+    """
+    built_wheel = fixture_dir("distributions") / "demo-0.1.0-py2.py3-none-any.whl"
+    mock_prepare = mocker.patch(
+        "poetry.installation.chef.Chef._prepare", return_value=built_wheel
+    )
+    sdist = fixture_dir("distributions") / "demo-0.1.0.tar.gz"
+    mocker.patch(
+        "poetry.utils.cache.ArtifactCache._get_cached_archive", return_value=sdist
+    )
+
+    url = "https://files.pythonhosted.org/demo-0.1.0.tar.gz"
+    if source_type == "url":
+        package = Package("demo", "0.1.0", source_type="url", source_url=url)
+    else:
+        package = Package("demo", "0.1.0")
+        mocker.patch.object(
+            Executor, "_download", lambda self, op: self._download_link(op, Link(url))
+        )
+    # The lock file pins a different hash than the one of the served archive.
+    package.files = [{"file": "demo-0.1.0.tar.gz", "hash": "sha256:" + "0" * 64}]
+
+    executor = Executor(tmp_venv, pool, config, io)
+    return_code = executor.execute([Install(package)])
+
+    output = io.fetch_output()
+    assert return_code == 1, f"\noutput: {output}\n"
+    assert "not found in known hashes" in output
+    mock_prepare.assert_not_called()
+    assert not list(tmp_venv.site_packages.distributions(name=package.name))
+
+
 @pytest.mark.parametrize(
     "source_url,written_source_url",
     [
@@ -969,7 +1250,6 @@ def test_executor_should_write_pep610_url_references_for_git(
     clone_spy = mocker.spy(Git, "clone")
 
     source_resolved_reference = "123456"
-    source_url = source_url
 
     package = Package(
         "demo",
@@ -1104,22 +1384,22 @@ def test_executor_should_install_multiple_packages_from_same_git_repository(
     wheel: Path,
 ) -> None:
     package_a = Package(
-        "package_a",
+        "one",
         "0.1.2",
         source_type="git",
         source_reference="master",
         source_resolved_reference="123456",
         source_url="https://github.com/demo/subdirectories.git",
-        source_subdirectory="package_a",
+        source_subdirectory="one",
     )
     package_b = Package(
-        "package_b",
+        "two",
         "0.1.2",
         source_type="git",
         source_reference="master",
         source_resolved_reference="123456",
         source_url="https://github.com/demo/subdirectories.git",
-        source_subdirectory="package_b",
+        source_subdirectory="two",
     )
 
     chef = Chef(artifact_cache, tmp_venv, Factory.create_pool(config))
@@ -1128,13 +1408,59 @@ def test_executor_should_install_multiple_packages_from_same_git_repository(
 
     executor = Executor(tmp_venv, pool, config, io)
     executor._chef = chef
-    executor.execute([Install(package_a), Install(package_b)])
+    return_code = executor.execute([Install(package_a), Install(package_b)])
+
+    assert return_code == 0, io.fetch_error()
+    assert spy.call_count == 2
 
     archive_arg = spy.call_args_list[0][0][0]
-    assert archive_arg == tmp_venv.path / "src/subdirectories/package_a"
+    assert archive_arg == tmp_venv.path / "src/subdirectories/one"
 
     archive_arg = spy.call_args_list[1][0][0]
-    assert archive_arg == tmp_venv.path / "src/subdirectories/package_b"
+    assert archive_arg == tmp_venv.path / "src/subdirectories/two"
+
+
+def test_executor_should_abort_if_installing_first_package_from_same_git_repository_fails(
+    mocker: MockerFixture,
+    tmp_venv: VirtualEnv,
+    pool: RepositoryPool,
+    config: Config,
+    artifact_cache: ArtifactCache,
+    io: BufferedIO,
+    wheel: Path,
+) -> None:
+    package_a = Package(
+        "non-existent",
+        "0.1.2",
+        source_type="git",
+        source_reference="master",
+        source_resolved_reference="123456",
+        source_url="https://github.com/demo/subdirectories.git",
+        source_subdirectory="non-existent",
+    )
+    package_b = Package(
+        "two",
+        "0.1.2",
+        source_type="git",
+        source_reference="master",
+        source_resolved_reference="123456",
+        source_url="https://github.com/demo/subdirectories.git",
+        source_subdirectory="two",
+    )
+
+    chef = Chef(artifact_cache, tmp_venv, Factory.create_pool(config))
+    chef.set_directory_wheel(wheel)
+    spy = mocker.spy(chef, "prepare")
+
+    executor = Executor(tmp_venv, pool, config, io)
+    executor._chef = chef
+    return_code = executor.execute([Install(package_a), Install(package_b)])
+
+    assert return_code == 1
+    assert spy.call_count == 1
+
+    archive_arg = spy.call_args_list[0][0][0]
+    assert archive_arg == tmp_venv.path / "src/subdirectories/non-existent"
 
 
 def test_executor_should_install_multiple_packages_from_forked_git_repository(
@@ -1171,7 +1497,9 @@ def test_executor_should_install_multiple_packages_from_forked_git_repository(
 
     executor = Executor(tmp_venv, pool, config, io)
     executor._chef = chef
-    executor.execute([Install(package_a), Install(package_b)])
+    return_code = executor.execute([Install(package_a), Install(package_b)])
+
+    assert return_code == 0, io.fetch_error()
 
     # Verify that the repo for package_a is not re-used for package_b.
     # both repos must be cloned serially into separate directories.
@@ -1258,10 +1586,12 @@ def test_executor_should_be_initialized_with_correct_workers(
     ],
 )
 @pytest.mark.parametrize("editable", [False, True])
+@pytest.mark.parametrize("source_type", ["directory", "git", "git subdirectory"])
 def test_build_backend_errors_are_reported_correctly_if_caused_by_subprocess(
     failing_method: str,
     exception: Exception,
     editable: bool,
+    source_type: str,
     mocker: MockerFixture,
     config: Config,
     pool: RepositoryPool,
@@ -1277,52 +1607,130 @@ def test_build_backend_errors_are_reported_correctly_if_caused_by_subprocess(
 
     package_name = "simple-project"
     package_version = "1.2.3"
-    directory_package = Package(
+    source_reference: str | None = None
+    source_sub_directory: str | None = None
+    if source_type == "directory":
+        source_url = fixture_dir("simple_project").resolve().as_posix()
+        source_resolved_reference = None
+        pip_url = path_to_url(source_url)
+        pip_editable_requirement = source_url
+    elif source_type == "git":
+        source_url = "https://github.com/demo/demo.git"
+        source_reference = "v2.0"
+        source_resolved_reference = "12345678"
+        pip_url = f"git+{source_url}@{source_reference}"
+        pip_editable_requirement = f"{pip_url}#egg={package_name}"
+    elif source_type == "git subdirectory":
+        source_type = "git"
+        source_sub_directory = "one"
+        source_url = "https://github.com/demo/subdirectories.git"
+        source_reference = "v2.0"
+        source_resolved_reference = "12345678"
+        pip_base_url = f"git+{source_url}@{source_reference}"
+        pip_url = f"{pip_base_url}#subdirectory={source_sub_directory}"
+        pip_editable_requirement = (
+            f"{pip_base_url}#egg={package_name}&subdirectory={source_sub_directory}"
+        )
+    else:
+        raise ValueError(f"Unknown source type: {source_type}")
+    package = Package(
         package_name,
         package_version,
-        source_type="directory",
-        source_url=fixture_dir("simple_project").resolve().as_posix(),
+        source_type=source_type,
+        source_url=source_url,
+        source_reference=source_reference,
+        source_resolved_reference=source_resolved_reference,
+        source_subdirectory=source_sub_directory,
         develop=editable,
     )
     # must not be included in the error message
-    directory_package.python_versions = ">=3.7"
+    package.python_versions = ">=3.7"
 
-    return_code = executor.execute([Install(directory_package)])
+    return_code = executor.execute([Install(package)])
 
     assert return_code == 1
 
-    package_url = directory_package.source_url
-    expected_start = f"""
-Package operations: 1 install, 0 updates, 0 removals
-
-  - Installing {package_name} ({package_version} {package_url})
-
-  IsolatedBuildError
-
-  hide the original error
-  \
-
-  original error
-"""
-
-    assert directory_package.source_url is not None
+    assert package.source_url is not None
     if editable:
         pip_command = "pip wheel --no-cache-dir --use-pep517 --editable"
-        requirement = directory_package.source_url
-        assert Path(requirement).exists()
+        requirement = pip_editable_requirement
+        if source_type == "directory":
+            assert Path(requirement).exists()
     else:
         pip_command = "pip wheel --no-cache-dir --use-pep517"
-        requirement = f"{package_name} @ {path_to_url(directory_package.source_url)}"
-    expected_end = f"""
-Note: This error originates from the build backend, and is likely not a problem with \
-poetry but with {package_name} ({package_version} {package_url}) not supporting \
-PEP 517 builds. You can verify this by running '{pip_command} "{requirement}"'.
+        requirement = f"{package_name} @ {pip_url}"
+
+    version_details = package.source_resolved_reference or package.source_url
+    expected_source_string = f"{package_name} ({package_version} {version_details})"
+    expected_pip_command = f'{pip_command} "{requirement}"'
+
+    expected_output = f"""
+Package operations: 1 install, 0 updates, 0 removals
+
+  - Installing {expected_source_string}
+
+PEP517 build of a dependency failed
+
+hide the original error
+"""
+
+    if isinstance(exception, CalledProcessError):
+        expected_output += f"\n    | {exception}\n    | \n    | original error\n"
+
+    expected_output += f"""
+Note: This error originates from the build backend, and is likely not a problem \
+with poetry but one of the following issues with {expected_source_string}
+
+  - not supporting PEP 517 builds
+  - not specifying PEP 517 build requirements correctly
+  - the build requirements are incompatible with your operating system or Python version
+  - the build requirements are missing system dependencies (eg: compilers, libraries, headers).
+
+You can verify this by running {expected_pip_command}.
 
 """
 
+    assert io.fetch_output() == expected_output
+
+
+def test_build_backend_error_includes_config_settings_in_pip_command(
+    mocker: MockerFixture,
+    config: Config,
+    pool: RepositoryPool,
+    io: BufferedIO,
+    env: MockEnv,
+    fixture_dir: FixtureDirGetter,
+) -> None:
+    """String config setting values must not be iterated per-character."""
+    error = BuildBackendException(Exception("build failed"), description="build failed")
+    mocker.patch.object(ProjectBuilder, "build", side_effect=error)
+    io.set_verbosity(Verbosity.NORMAL)
+
+    config.merge(
+        {
+            "installer": {
+                "build-config-settings": {
+                    "simple-project": {
+                        "CC": "gcc",
+                        "--build-option": ["--one", "--two"],
+                    },
+                },
+            },
+        }
+    )
+
+    executor = Executor(env, pool, config, io)
+    source_url = fixture_dir("simple_project").resolve().as_posix()
+    package = Package(
+        "simple-project", "1.2.3", source_type="directory", source_url=source_url
+    )
+
+    executor.execute([Install(package)])
+
     output = io.fetch_output()
-    assert output.startswith(expected_start)
-    assert output.endswith(expected_end)
+    assert "--config-settings='CC=gcc'" in output
+    assert "--config-settings='--build-option=--one'" in output
+    assert "--config-settings='--build-option=--two'" in output
 
 
 @pytest.mark.parametrize("encoding", ["utf-8", "latin-1"])
@@ -1573,7 +1981,7 @@ Package operations: 1 install, 0 updates, 0 removals
     ],
 )
 def test_executor_known_hashes(
-    package_files: list[dict[str, str]],
+    package_files: list[PackageFile],
     expected_url_reference: dict[str, Any],
     tmp_venv: VirtualEnv,
     pool: RepositoryPool,
@@ -1592,6 +2000,37 @@ def test_executor_known_hashes(
     executor.execute([Install(package)])
     expected_url_reference["url"] = package_source_url.as_uri()
     verify_installed_distribution(tmp_venv, package, expected_url_reference)
+
+
+def test_executor_rejects_an_archive_not_listed_in_the_lock_file(
+    tmp_venv: VirtualEnv,
+    pool: RepositoryPool,
+    config: Config,
+    io: BufferedIO,
+    fixture_dir: FixtureDirGetter,
+) -> None:
+    """The served filename must not decide whether the hash is checked. A lock
+    file that pins hashes has to reject an archive it does not list.
+    """
+    url = (fixture_dir("distributions") / "demo-0.1.0.tar.gz").resolve()
+    package = Package("demo", "0.1.0", source_type="file", source_url=url.as_posix())
+    # The lock pins a hash, but under a filename the served archive does not use.
+    package.files = [
+        {
+            "file": "demo-0.1.0-py2.py3-none-any.whl",
+            "hash": "sha256:" + "0" * 64,
+        },
+    ]
+
+    executor = Executor(tmp_venv, pool, config, io)
+    return_code = executor.execute([Install(package)])
+
+    distributions = list(tmp_venv.site_packages.distributions(name=package.name))
+    assert len(distributions) == 0
+
+    output = io.fetch_output()
+    assert return_code == 1, f"\noutput: {output}\n"
+    assert "is not listed in the lock file" in output
 
 
 def test_executor_no_supported_hash_types(
@@ -1625,3 +2064,272 @@ def test_executor_no_supported_hash_types(
     assert return_code == 1, f"\noutput: {output}\nerror: {error}\n"
     assert "No usable hash type(s) for demo" in output
     assert "hash_blah:1234567890abcdefghijklmnopqrstyzwxyz" in output
+
+
+def test_executor_remove_uses_run_pip_by_default(
+    config: Config,
+    pool: RepositoryPool,
+    io: BufferedIO,
+    env: MockEnv,
+) -> None:
+    executor = Executor(env, pool, config, io)
+    package = Package("attrs", "17.4.0")
+
+    assert executor._remove(package) == 0
+    assert len(env.executed) == 1
+    assert env.executed[0][-3:] == ["uninstall", "attrs", "-y"]
+
+
+def test_executor_remove_uses_builtin_when_enabled(
+    config: Config,
+    pool: RepositoryPool,
+    io: BufferedIO,
+    env: MockEnv,
+    mocker: MockerFixture,
+) -> None:
+    config.merge({"installer": {"builtin-uninstall": True}})
+    fake_pathset = mocker.MagicMock()
+    uninstall_mock = mocker.patch(
+        "poetry.installation.executor.uninstall_distribution",
+        return_value=fake_pathset,
+    )
+
+    executor = Executor(env, pool, config, io)
+    package = Package("attrs", "17.4.0")
+
+    assert executor._remove(package) == 0
+    assert env.executed == []
+    uninstall_mock.assert_called_once_with(env, "attrs")
+
+
+def test_executor_remove_builtin_skips_when_not_installed(
+    config: Config,
+    pool: RepositoryPool,
+    io: BufferedIO,
+    env: MockEnv,
+    mocker: MockerFixture,
+) -> None:
+    config.merge({"installer": {"builtin-uninstall": True}})
+    mocker.patch(
+        "poetry.installation.executor.uninstall_distribution",
+        return_value=None,
+    )
+
+    executor = Executor(env, pool, config, io)
+    package = Package("ghost", "1.0.0")
+
+    assert executor._remove(package) == 0
+    assert env.executed == []
+
+
+def test_executor_remove_builtin_end_to_end_removes_files(
+    config: Config,
+    pool: RepositoryPool,
+    io: BufferedIO,
+    env: MockEnv,
+) -> None:
+    # End-to-end: with the builtin uninstaller enabled, Executor._remove must
+    # actually delete an installed distribution's files from disk. Unlike the
+    # wiring tests above, uninstall_distribution is NOT mocked here.
+    config.merge({"installer": {"builtin-uninstall": True}})
+
+    purelib = Path(env.paths["purelib"])
+    purelib.mkdir(parents=True, exist_ok=True)
+
+    pkg_dir = purelib / "demo"
+    pkg_dir.mkdir()
+    init_py = pkg_dir / "__init__.py"
+    init_py.write_text("# demo\n", encoding="utf-8")
+
+    dist_info = purelib / "demo-1.0.0.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: demo\nVersion: 1.0.0\n", encoding="utf-8"
+    )
+    with (dist_info / "RECORD").open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(("demo/__init__.py", "", ""))
+        writer.writerow(("demo-1.0.0.dist-info/METADATA", "", ""))
+        writer.writerow(("demo-1.0.0.dist-info/RECORD", "", ""))
+
+    executor = Executor(env, pool, config, io)
+
+    assert executor._remove(Package("demo", "1.0.0")) == 0
+    # No pip subprocess was spawned ...
+    assert env.executed == []
+    # ... and the distribution's files (and .dist-info) are gone from disk.
+    assert not init_py.exists()
+    assert not pkg_dir.exists()
+    assert not dist_info.exists()
+
+
+def test_uninstall_builtin_failure_propagates(
+    config: Config,
+    pool: RepositoryPool,
+    io: BufferedIO,
+    env: MockEnv,
+    mocker: MockerFixture,
+) -> None:
+    # The builtin uninstaller raises when a file cannot be removed. On a
+    # standalone uninstall operation that error must propagate (so the operation
+    # is reported as Failed) rather than being swallowed into a success.
+    config.merge({"installer": {"builtin-uninstall": True}})
+    mocker.patch(
+        "poetry.installation.executor.uninstall_distribution",
+        side_effect=OSError("cannot remove file"),
+    )
+
+    executor = Executor(env, pool, config, io)
+    operation = Uninstall(Package("demo", "1.0.0"))
+
+    with pytest.raises(OSError, match="cannot remove file"):
+        executor._do_execute_operation(operation)
+
+    # No pip subprocess is involved on the builtin path.
+    assert env.executed == []
+
+
+def _make_update_op(tmp_path: Path) -> Update:
+    initial = Package(
+        "demo",
+        "1.0.0",
+        source_type="file",
+        source_url=str(tmp_path / "demo-1.0.0-py3-none-any.whl"),
+    )
+    target = Package(
+        "demo",
+        "2.0.0",
+        source_type="file",
+        source_url=str(tmp_path / "demo-2.0.0-py3-none-any.whl"),
+    )
+    return Update(initial, target)
+
+
+def test_update_uninstalls_then_installs_when_uninstall_succeeds(
+    config: Config,
+    pool: RepositoryPool,
+    io: BufferedIO,
+    env: MockEnv,
+    mocker: MockerFixture,
+    tmp_path: Path,
+) -> None:
+    config.merge({"installer": {"builtin-uninstall": True}})
+    uninstall_mock = mocker.patch(
+        "poetry.installation.executor.uninstall_distribution",
+        return_value=mocker.Mock(),
+    )
+    wheel_install = mocker.patch.object(WheelInstaller, "install")
+    fake_archive = tmp_path / "demo-2.0.0-py3-none-any.whl"
+    fake_archive.write_bytes(b"")
+    mocker.patch.object(Executor, "_prepare_archive", return_value=fake_archive)
+
+    executor = Executor(env, pool, config, io)
+    assert executor._install(_make_update_op(tmp_path)) == 0
+
+    # The old version is uninstalled and the new version is then installed.
+    uninstall_mock.assert_called_once_with(env, "demo")
+    wheel_install.assert_called_once()
+
+
+def test_update_continues_when_builtin_uninstall_returns_none(
+    config: Config,
+    pool: RepositoryPool,
+    io: BufferedIO,
+    env: MockEnv,
+    mocker: MockerFixture,
+    tmp_path: Path,
+) -> None:
+    config.merge({"installer": {"builtin-uninstall": True}})
+    uninstall_mock = mocker.patch(
+        "poetry.installation.executor.uninstall_distribution",
+        return_value=None,
+    )
+    wheel_install = mocker.patch.object(WheelInstaller, "install")
+    fake_archive = tmp_path / "demo-2.0.0-py3-none-any.whl"
+    fake_archive.write_bytes(b"")
+    mocker.patch.object(Executor, "_prepare_archive", return_value=fake_archive)
+
+    executor = Executor(env, pool, config, io)
+    assert executor._install(_make_update_op(tmp_path)) == 0
+
+    # A no-op builtin uninstall must not block installing the new wheel.
+    uninstall_mock.assert_called_once_with(env, "demo")
+    wheel_install.assert_called_once()
+    assert env.executed == []
+
+
+def test_update_aborts_install_when_builtin_uninstall_fails(
+    config: Config,
+    pool: RepositoryPool,
+    io: BufferedIO,
+    env: MockEnv,
+    mocker: MockerFixture,
+    tmp_path: Path,
+) -> None:
+    # The builtin uninstaller raises when a file cannot be removed. The update
+    # must be aborted so the new version is not installed over the old one.
+    config.merge({"installer": {"builtin-uninstall": True}})
+    mocker.patch(
+        "poetry.installation.executor.uninstall_distribution",
+        side_effect=OSError("cannot remove file"),
+    )
+    wheel_install = mocker.patch.object(WheelInstaller, "install")
+    fake_archive = tmp_path / "demo-2.0.0-py3-none-any.whl"
+    fake_archive.write_bytes(b"")
+    mocker.patch.object(Executor, "_prepare_archive", return_value=fake_archive)
+
+    executor = Executor(env, pool, config, io)
+    with pytest.raises(OSError, match="cannot remove file"):
+        executor._install(_make_update_op(tmp_path))
+
+    # The new version must not be installed over the old one.
+    wheel_install.assert_not_called()
+
+
+def test_update_propagates_pip_uninstall_interrupt(
+    config: Config,
+    pool: RepositoryPool,
+    io: BufferedIO,
+    env: MockEnv,
+    mocker: MockerFixture,
+    tmp_path: Path,
+) -> None:
+    # pip path; pip uninstall is interrupted (-2). _install must surface
+    # that code without attempting the subsequent wheel install.
+    mocker.patch.object(Executor, "run_pip", return_value=-2)
+    wheel_install = mocker.patch.object(WheelInstaller, "install")
+    fake_archive = tmp_path / "demo-2.0.0-py3-none-any.whl"
+    fake_archive.write_bytes(b"")
+    mocker.patch.object(Executor, "_prepare_archive", return_value=fake_archive)
+
+    executor = Executor(env, pool, config, io)
+    assert executor._install(_make_update_op(tmp_path)) == -2
+    wheel_install.assert_not_called()
+
+
+def test_update_install_failure_propagates_with_pip_path(
+    config: Config,
+    pool: RepositoryPool,
+    io: BufferedIO,
+    env: MockEnv,
+    mocker: MockerFixture,
+    tmp_path: Path,
+) -> None:
+    # Default config: builtin-uninstall is False, so the pip path is used and the
+    # builtin uninstaller is not involved. An install failure must still propagate.
+    uninstall_mock = mocker.patch("poetry.installation.executor.uninstall_distribution")
+    mocker.patch.object(
+        WheelInstaller, "install", side_effect=RuntimeError("install blew up")
+    )
+    fake_archive = tmp_path / "demo-2.0.0-py3-none-any.whl"
+    fake_archive.write_bytes(b"")
+    mocker.patch.object(Executor, "_prepare_archive", return_value=fake_archive)
+
+    executor = Executor(env, pool, config, io)
+    with pytest.raises(RuntimeError, match="install blew up"):
+        executor._install(_make_update_op(tmp_path))
+
+    # builtin uninstaller must not be involved on the pip path
+    uninstall_mock.assert_not_called()
+    # pip uninstall was invoked for the initial version
+    assert any(cmd[-3:] == ["uninstall", "demo", "-y"] for cmd in env.executed)

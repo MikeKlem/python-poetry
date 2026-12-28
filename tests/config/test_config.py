@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 
@@ -10,10 +11,14 @@ from typing import Any
 import pytest
 
 from poetry.config.config import Config
+from poetry.config.config import PackageFilterPolicy
 from poetry.config.config import boolean_normalizer
 from poetry.config.config import int_normalizer
+from poetry.config.config import str_list_normalizer
+from poetry.exceptions import PoetryError
 from poetry.utils.password_manager import PasswordManager
 from tests.helpers import flatten_dict
+from tests.helpers import isolated_environment
 
 
 if TYPE_CHECKING:
@@ -29,8 +34,34 @@ def get_options_based_on_normalizer(normalizer: Normalizer) -> Iterator[str]:
     flattened_config = flatten_dict(obj=Config.default_config, delimiter=".")
 
     for k in flattened_config:
-        if Config._get_normalizer(k) == normalizer:
+        if Config.get_normalizer(k) == normalizer:
             yield k
+
+
+def test_config_settings_in_sync_with_default_config() -> None:
+    assert set(Config.settings) == set(flatten_dict(Config.default_config))
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("foo, bar ,  baz", ["foo", "bar", "baz"]),
+        (", ,", []),
+        ("", []),
+    ],
+)
+def test_str_list_normalizer(value: str, expected: list[str]) -> None:
+    assert str_list_normalizer(value) == expected
+
+
+def test_package_filter_policy_normalizes_and_matches_packages() -> None:
+    policy = PackageFilterPolicy("PyTest,black")
+
+    assert policy.packages == frozenset({"black", "pytest"})
+    assert policy.allows("Poetry")
+    assert not policy.allows("PyTest")
+    assert policy.has_exact_package("PyTest")
+    assert not policy.has_exact_package("Poetry")
 
 
 @pytest.mark.parametrize(
@@ -39,9 +70,14 @@ def get_options_based_on_normalizer(normalizer: Normalizer) -> Iterator[str]:
         ("installer.parallel", True),
         ("virtualenvs.create", True),
         ("requests.max-retries", 0),
+        ("solver.min-release-age", 0),
+        ("solver.min-release-age-exclude", None),
+        ("solver.min-release-age-exclude-source", None),
     ],
 )
-def test_config_get_default_value(config: Config, name: str, value: bool) -> None:
+def test_config_get_default_value(
+    config: Config, name: str, value: bool | int | None
+) -> None:
     assert config.get(name) is value
 
 
@@ -51,9 +87,25 @@ def test_config_get_processes_depended_on_values(
     assert str(config_cache_dir / "virtualenvs") == config.get("virtualenvs.path")
 
 
+def test_config_process_resolves_falsy_values(config: Config) -> None:
+    """Falsy config values (False, 0) must not be treated as missing
+    during string interpolation."""
+    assert config.process("{requests.max-retries}") == "0"
+
+
 def generate_environment_variable_tests() -> Iterator[tuple[str, str, str, bool]]:
     data: list[tuple[Normalizer, list[tuple[str, Any]]]] = [
-        (boolean_normalizer, [("true", True), ("false", False)]),
+        (
+            boolean_normalizer,
+            [
+                ("true", True),
+                ("false", False),
+                ("True", True),
+                ("False", False),
+                ("1", True),
+                ("0", False),
+            ],
+        ),
         (int_normalizer, [("4", 4), ("2", 2)]),
     ]
 
@@ -98,6 +150,29 @@ def test_config_get_from_environment_variable_nested(
 
 
 @pytest.mark.parametrize(
+    ("name", "env_var", "env_value"),
+    [
+        ("requests.max-retries", "POETRY_REQUESTS_MAX_RETRIES", "not-a-number"),
+        ("installer.max-workers", "POETRY_INSTALLER_MAX_WORKERS", "not-a-number"),
+        ("solver.min-release-age", "POETRY_SOLVER_MIN_RELEASE_AGE", "not-a-number"),
+        # `installer.max-workers` has minimum 1, matching `poetry config installer.max-workers 0`.
+        ("installer.max-workers", "POETRY_INSTALLER_MAX_WORKERS", "0"),
+    ],
+)
+def test_config_get_from_environment_variable_invalid_int(
+    config: Config,
+    environ: Iterator[None],
+    name: str,
+    env_var: str,
+    env_value: str,
+) -> None:
+    os.environ[env_var] = env_value
+
+    with pytest.raises(PoetryError, match=env_var):
+        config.get(name)
+
+
+@pytest.mark.parametrize(
     ("path_config", "expected"),
     [("~/.venvs", Path.home() / ".venvs"), ("venv", Path("venv"))],
 )
@@ -117,3 +192,35 @@ def test_disabled_keyring_is_unavailable(
     config.config["keyring"]["enabled"] = False
     manager = PasswordManager(config)
     assert not manager.use_keyring
+
+
+@pytest.mark.parametrize(
+    ("value", "invalid"),
+    [
+        # non-serialised json
+        ("BAD=VALUE", True),
+        # good value
+        (json.dumps({"CC": "gcc", "--build-option": ["--one", "--two"]}), False),
+        # non-string key
+        ('{0: "hello"}', True),
+        # non-string value in list
+        ('{"world": ["hello", 0]}', True),
+    ],
+)
+def test_config_get_from_environment_variable_build_config_settings(
+    value: str,
+    invalid: bool,
+    config: Config,
+) -> None:
+    with isolated_environment(
+        {
+            "POETRY_INSTALLER_BUILD_CONFIG_SETTINGS_DEMO": value,
+        },
+        clear=True,
+    ):
+        configured_value = config.get("installer.build-config-settings.demo")
+
+        if invalid:
+            assert configured_value is None
+        else:
+            assert configured_value == json.loads(value)

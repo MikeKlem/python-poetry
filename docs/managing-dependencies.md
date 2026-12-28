@@ -11,29 +11,46 @@ type: docs
 
 # Managing dependencies
 
-{{% note %}}
-Since Poetry 2.0, main dependencies can be specified in `project.dependencies`
-instead of `tool.poetry.dependencies`.
+Poetry supports specifying main dependencies in the [`project.dependencies`]({{< relref "pyproject#dependencies" >}}) section of your `pyproject.toml`
+according to PEP 621. For legacy reasons and to define additional information that are only used by Poetry
+the [`tool.poetry.dependencies`]({{< relref "pyproject#dependencies-and-dependency-groups" >}}) sections can be used.
+
 See [Dependency specification]({{< relref "dependency-specification" >}}) for more information.
-Only main dependencies can be specified in the `project` section.
-Other groups must still be specified in the `tool.poetry` section.
-{{% /note %}}
 
 ## Dependency groups
 
-Poetry provides a way to **organize** your dependencies by **groups**. For instance, you might have
-dependencies that are only needed to test your project or to build the documentation.
+Poetry provides a way to **organize** your dependencies by **groups**.
 
-To declare a new dependency group, use a `tool.poetry.group.<group>` section
-where `<group>` is the name of your dependency group (for instance, `test`):
+The dependencies declared in `project.dependencies` respectively `tool.poetry.dependencies`
+are part of an implicit `main` group. Those dependencies are required by your project during runtime.
 
+Besides the `main` dependencies, you might have dependencies that are only needed to test your project
+or to build the documentation.
+
+To declare a new dependency group, use a `dependency-groups` section according to PEP 735 or
+a `tool.poetry.group.<group>` section where `<group>` is the name of your dependency group (for instance, `test`):
+
+{{< tabs tabTotal="2" tabID1="group-pep735" tabID2="group-poetry" tabName1="[dependency-groups]" tabName2="[tool.poetry]">}}
+
+{{< tab tabID="group-pep735" >}}
 ```toml
-[tool.poetry.group.test]  # This part can be left out
+[dependency-groups]
+test = [
+    "pytest (>=6.0.0,<7.0.0)",
+    "pytest-mock",
+]
+```
+{{< /tab >}}
 
+{{< tab tabID="group-poetry" >}}
+```toml
 [tool.poetry.group.test.dependencies]
 pytest = "^6.0.0"
 pytest-mock = "*"
 ```
+{{< /tab >}}
+{{< /tabs >}}
+
 
 {{% note %}}
 All dependencies **must be compatible with each other** across groups since they will
@@ -45,67 +62,12 @@ the dependencies logically.
 {{% /note %}}
 
 {{% note %}}
-The dependencies declared in `project.dependencies` respectively `tool.poetry.dependencies`
-are part of an implicit `main` group.
+Dependency groups, other than the implicit `main` group,
+must only contain dependencies you need in your development process.
+To declare a set of dependencies, which add additional functionality to the project
+during runtime, use [extras]({{< relref "pyproject#extras" >}}) instead.
 {{% /note %}}
 
-```toml
-[project]
-# ...
-dependencies = [  # main dependency group
-    "httpx",
-    "pendulum",
-]
-
-[tool.poetry.group.test.dependencies]
-pytest = "^6.0.0"
-pytest-mock = "*"
-```
-
-```toml
-[tool.poetry.dependencies]  # main dependency group
-httpx = "*"
-pendulum = "*"
-
-[tool.poetry.group.test.dependencies]
-pytest = "^6.0.0"
-pytest-mock = "*"
-```
-
-{{% note %}}
-Dependency groups, other than the implicit `main` group, must only contain dependencies you need in your development
-process. Installing them is only possible by using Poetry.
-
-To declare a set of dependencies, which add additional functionality to the project during runtime,
-use [extras]({{< relref "pyproject#extras" >}}) instead. Extras can be installed by the end user using `pip`.
-{{% /note %}}
-
-{{% note %}}
-**A note about defining a `dev` dependencies group**
-
-The proper way to define a `dev` dependencies group since Poetry 1.2.0 is the following:
-
-```toml
-[tool.poetry.group.dev.dependencies]
-pytest = "^6.0.0"
-pytest-mock = "*"
-```
-
-This group notation is preferred since Poetry 1.2.0 and not usable in earlier versions.
-For backwards compatibility with older versions of Poetry,
-any dependency declared in the `dev-dependencies` section will automatically be added to the `dev` group.
-So the above and following notations are equivalent:
-
-```toml
-# Poetry pre-1.2.x style, understood by Poetry 1.0–1.2
-[tool.poetry.dev-dependencies]
-pytest = "^6.0.0"
-pytest-mock = "*"
-```
-
-Poetry will slowly transition away from the `dev-dependencies` notation which will soon be deprecated,
-so it's advised to migrate your existing development dependencies to the new `group` notation.
-{{% /note %}}
 
 ### Optional groups
 
@@ -113,6 +75,21 @@ A dependency group can be declared as optional. This makes sense when you have
 a group of dependencies that are only required in a particular environment or for
 a specific purpose.
 
+{{< tabs tabTotal="2" tabID1="group-optional-pep735" tabID2="group-optional-poetry" tabName1="[dependency-groups]" tabName2="[tool.poetry]">}}
+
+{{< tab tabID="group-optional-pep735" >}}
+```toml
+[dependency-groups]
+docs = [
+    "mkdocs",
+]
+
+[tool.poetry.group.docs]
+optional = true
+```
+{{< /tab >}}
+
+{{< tab tabID="group-optional-poetry" >}}
 ```toml
 [tool.poetry.group.docs]
 optional = true
@@ -120,6 +97,10 @@ optional = true
 [tool.poetry.group.docs.dependencies]
 mkdocs = "*"
 ```
+{{< /tab >}}
+{{< /tabs >}}
+
+
 
 Optional groups can be installed in addition to the **default** dependencies by using the `--with`
 option of the [`install`]({{< relref "cli#install" >}}) command.
@@ -132,6 +113,52 @@ poetry install --with docs
 Optional group dependencies will **still** be resolved alongside other dependencies, so
 special care should be taken to ensure they are compatible with each other.
 {{% /warning %}}
+
+### Including dependencies from other groups
+
+You can include dependencies from one group in another group.
+This is useful when you want to aggregate dependencies from multiple groups into a single group.
+
+{{< tabs tabTotal="2" tabID1="group-include-pep735" tabID2="group-include-poetry" tabName1="[dependency-groups]" tabName2="[tool.poetry]">}}
+
+{{< tab tabID="group-include-pep735" >}}
+```toml
+[dependency-groups]
+test = [
+    "pytest (>=8.0.0,<9.0.0)",
+]
+lint = [
+    "ruff (>=0.11.0,<0.12.0)",
+]
+dev = [
+    { include-group = "test" },
+    { include-group = "lint" },
+    "tox",
+]
+```
+{{< /tab >}}
+
+{{< tab tabID="group-include-poetry" >}}
+```toml
+[tool.poetry.group.test.dependencies]
+pytest = "^8.0.0"
+
+[tool.poetry.group.lint.dependencies]
+ruff = "^0.11"
+
+[tool.poetry.group.dev]
+include-groups = [
+    "test",
+    "lint",
+]
+
+[tool.poetry.group.dev.dependencies]
+tox = "*"
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+In this example, the `dev` group includes all dependencies from the `test` and `lint` groups.
 
 ### Adding a dependency to a group
 
@@ -150,9 +177,8 @@ If the group does not already exist, it will be created automatically.
 `poetry install`.
 
 {{% note %}}
-The default set of dependencies for a project includes the implicit `main` group defined in
-`tool.poetry.dependencies` as well as all groups that are not explicitly marked as an
-[optional group]({{< relref "#optional-groups" >}}).
+The default set of dependencies for a project includes the implicit `main` group as well as all
+groups that are not explicitly marked as an [optional group]({{< relref "#optional-groups" >}}).
 {{% /note %}}
 
 You can **exclude** one or more groups with the `--without` option:
@@ -217,28 +243,24 @@ Poetry supports what's called dependency synchronization. Dependency synchroniza
 that the locked dependencies in the `poetry.lock` file are the only ones present
 in the environment, removing anything that's not necessary.
 
-This is done by using the `--sync` option of the `install` command:
+This is done by using the `sync` command:
 
 ```bash
-poetry install --sync
+poetry sync
 ```
 
-The `--sync` option can be combined with any [dependency groups]({{< relref "#dependency-groups" >}}) related options
-to synchronize the environment with specific groups. Note that extras are separate.  Any
-extras not selected for install are always removed, regardless of `--sync`.
+The `sync` command can be combined with any [dependency groups]({{< relref "#dependency-groups" >}}) related options
+to synchronize the environment with specific groups. Note that extras are separate.
+Any extras not selected for install are always removed.
 
 ```bash
-poetry install --without dev --sync
-poetry install --with docs --sync
-poetry install --only dev
+poetry sync --without dev
+poetry sync --with docs
+poetry sync --only dev
 ```
-
-{{% note %}}
-The `--sync` option replaces the `--remove-untracked` option which is now deprecated.
-{{% /note %}}
 
 ## Layering optional groups
 
-When you omit the `--sync` option, you can install any subset of optional groups without removing
+When using the `install` command without the `--sync` option, you can install any subset of optional groups without removing
 those that are already installed.  This is very useful, for example, in multi-stage
 Docker builds, where you run `poetry install` multiple times in different build stages.

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from datetime import UTC
+from datetime import datetime
 from io import BytesIO
 from typing import TYPE_CHECKING
+from typing import Any
 
 import pytest
 
+from packaging.utils import NormalizedName
 from packaging.utils import canonicalize_name
 from poetry.core.constraints.version import Version
 from poetry.core.packages.dependency import Dependency
@@ -16,6 +20,8 @@ from poetry.repositories.pypi_repository import PyPiRepository
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pytest_mock import MockerFixture
 
     from tests.types import DistributionHashGetter
@@ -81,8 +87,61 @@ def test_find_packages_yanked(
     assert [str(p.version) for p in packages] == expected
 
 
+@pytest.mark.parametrize(
+    "min_release_age_exclude", [set(), {"a", "b"}, {"requests", "other"}]
+)
+def test_find_packages_min_release_age(
+    pypi_repository: PyPiRepository, min_release_age_exclude: set[NormalizedName]
+) -> None:
+    """Versions with files uploaded within min-release-age days are filtered."""
+    repo = pypi_repository
+    # requests fixture upload times:
+    #   2.18.0: 2017-06-14, 2.18.1: 2017-06-14, 2.18.2: 2017-07-25,
+    #   2.18.3: 2017-08-02, 2.18.4: 2017-08-15, 2.19.0: 2018-06-12
+    # Set "now" to 2017-08-20 with min-release-age=10 days.
+    # Cutoff = 2017-08-10. Versions with any file uploaded after that are filtered.
+    # Note that 2.19.0 is uploaded in the future ;)
+    repo._min_release_age_cutoff = datetime(2017, 8, 10, tzinfo=UTC)
+    repo._min_release_age_exclude = min_release_age_exclude
+    packages = repo.find_packages(Factory.create_dependency("requests", ">=2.18.0"))
+
+    expected_versions = [
+        "2.18.0",
+        "2.18.1",
+        "2.18.2",
+        "2.18.3",
+    ]
+    expected_filtered = {"requests": {Version.parse("2.18.4"), Version.parse("2.19.0")}}
+    if "requests" in min_release_age_exclude:
+        expected_versions += ["2.18.4", "2.19.0"]
+        expected_filtered = {}
+
+    assert [str(p.version) for p in packages] == expected_versions
+    assert repo._age_filtered_versions == expected_filtered
+
+
+@pytest.mark.parametrize(
+    "constraints", [(">=2.18.0", "<2.19.0"), ("<2.19.0", ">=2.18.0")]
+)
+def test_find_packages_min_release_age_multiple_calls(
+    pypi_repository: PyPiRepository, constraints: tuple[str, str]
+) -> None:
+    """See test_find_packages_min_release_age for basic setup."""
+    repo = pypi_repository
+    repo._min_release_age_cutoff = datetime(2017, 8, 10, tzinfo=UTC)
+
+    repo.find_packages(Factory.create_dependency("requests", constraints[0]))
+    repo.find_packages(Factory.create_dependency("requests", constraints[1]))
+
+    expected_filtered = {"requests": {Version.parse("2.18.4"), Version.parse("2.19.0")}}
+
+    assert repo._age_filtered_versions == expected_filtered
+
+
 def test_package(
-    pypi_repository: PyPiRepository, dist_hash_getter: DistributionHashGetter
+    pypi_repository: PyPiRepository,
+    dist_hash_getter: DistributionHashGetter,
+    get_pypi_file_info: Callable[[str], dict[str, Any]],
 ) -> None:
     repo = pypi_repository
 
@@ -97,7 +156,10 @@ def test_package(
     assert package.files == [
         {
             "file": filename,
-            "hash": (f"sha256:{dist_hash_getter(filename).sha256}"),
+            "hash": f"sha256:{dist_hash_getter(filename).sha256}",
+            "url": (file_info := get_pypi_file_info(filename))["url"],
+            "size": file_info["size"],
+            "upload_time": file_info["upload_time_iso_8601"],
         }
         for filename in [
             f"{package.name}-{package.version}-py2.py3-none-any.whl",
@@ -106,7 +168,7 @@ def test_package(
     ]
     win_inet = package.extras[canonicalize_name("socks")][1]
     assert win_inet.name == "win-inet-pton"
-    assert win_inet.python_versions == "~2.7 || ~2.6"
+    assert win_inet.python_versions in {"~2.7 || ~2.6", ">=2.6 <2.8"}
 
     # Different versions of poetry-core simplify the following marker differently,
     # either is fine.
@@ -118,7 +180,11 @@ def test_package(
         'sys_platform == "win32" and python_version == "2.7" and extra == "socks" or'
         ' sys_platform == "win32" and python_version == "2.6" and extra == "socks"'
     )
-    assert str(win_inet.marker) in {marker1, marker2}
+    marker3 = (
+        'sys_platform == "win32" and python_version >= "2.6" and python_version < '
+        '"2.8" and extra == "socks"'
+    )
+    assert str(win_inet.marker) in {marker1, marker2, marker3}
 
 
 @pytest.mark.parametrize(
@@ -143,6 +209,21 @@ def test_package_yanked(
     assert str(package.version) == version
     assert package.yanked is yanked
     assert package.yanked_reason == yanked_reason
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_package_yanked_no_dependencies(
+    pypi_repository: PyPiRepository, fallback: bool
+) -> None:
+    repo = pypi_repository
+    repo._fallback = fallback
+
+    package = repo.package("isodate", Version.parse("0.7.0"))
+
+    assert package.name == "isodate"
+    assert str(package.version) == "0.7.0"
+    assert package.yanked is True
+    assert package.yanked_reason == "fails for py2.7 but is not marked as py3 only."
 
 
 def test_package_not_canonicalized(pypi_repository: PyPiRepository) -> None:
@@ -297,7 +378,9 @@ def test_invalid_versions_ignored(pypi_repository: PyPiRepository) -> None:
 def test_get_should_invalid_cache_on_too_many_redirects_error(
     mocker: MockerFixture,
 ) -> None:
-    delete_cache = mocker.patch("cachecontrol.caches.file_cache.FileCache.delete")
+    delete_cache = mocker.patch(
+        "cachecontrol.caches.file_cache.SeparateBodyFileCache.delete"
+    )
 
     response = Response()
     response.status_code = 200
@@ -346,3 +429,27 @@ def test_get_release_info_includes_only_supported_types(
 
     assert len(release_info["files"]) == 1
     assert release_info["files"][0]["file"] == "hbmqtt-0.9.6.tar.gz"
+
+
+@pytest.mark.parametrize(
+    ("query", "count"),
+    [
+        ("non-existent", 0),  # no match
+        ("requests", 6),  # exact match
+        ("hbmqtt==0.9.6", 1),  # exact dependency match
+        ("requests>=2.18.4", 2),  # range dependency match
+        ("request", 0),  # partial match
+        ("reques*", 0),  # bad token
+        ("reques t", 0),  # bad token
+        (["requests", "hbmqtt"], 7),  # list of tokens
+    ],
+)
+def test_search_fallbacks_to_find_packages(
+    query: str | list[str],
+    count: int,
+    pypi_repository: PyPiRepository,
+    with_disallowed_pypi_search_html: None,
+) -> None:
+    repo = pypi_repository
+    packages = repo.search(query)
+    assert len(packages) == count

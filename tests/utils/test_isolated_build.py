@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import shutil
 import sys
+import uuid
 
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+
+from poetry.core.packages.dependency import Dependency
 
 from poetry.factory import Factory
 from poetry.puzzle.exceptions import SolverProblemError
@@ -14,6 +17,7 @@ from poetry.puzzle.provider import IncompatibleConstraintsError
 from poetry.repositories import RepositoryPool
 from poetry.repositories.installed_repository import InstalledRepository
 from poetry.utils.env import ephemeral_environment
+from poetry.utils.isolated_build import CONSTRAINTS_GROUP_NAME
 from poetry.utils.isolated_build import IsolatedBuildInstallError
 from poetry.utils.isolated_build import IsolatedEnv
 from poetry.utils.isolated_build import isolated_builder
@@ -56,6 +60,58 @@ def test_isolated_env_install_success(pool: RepositoryPool) -> None:
         )
 
 
+def test_isolated_env_install_with_constraints_success(pool: RepositoryPool) -> None:
+    constraints = [
+        Dependency("poetry-core", "<2", groups=[CONSTRAINTS_GROUP_NAME]),
+        Dependency("attrs", ">1", groups=[CONSTRAINTS_GROUP_NAME]),
+    ]
+
+    with ephemeral_environment(Path(sys.executable)) as venv:
+        env = IsolatedEnv(venv, pool)
+        assert not InstalledRepository.load(venv).find_packages(
+            get_dependency("poetry-core")
+        )
+        assert not InstalledRepository.load(venv).find_packages(get_dependency("attrs"))
+
+        env.install({"poetry-core"}, constraints=constraints)
+        assert InstalledRepository.load(venv).find_packages(
+            get_dependency("poetry-core")
+        )
+        assert not InstalledRepository.load(venv).find_packages(get_dependency("attrs"))
+
+
+def test_isolated_env_install_discards_requirements_not_needed_by_env(
+    pool: RepositoryPool,
+) -> None:
+    with ephemeral_environment(Path(sys.executable)) as venv:
+        env = IsolatedEnv(venv, pool)
+        assert not InstalledRepository.load(venv).find_packages(
+            get_dependency("poetry-core")
+        )
+
+        venv_python_version = venv.get_marker_env().get("python_version")
+        package_one = uuid.uuid4().hex
+        package_two = uuid.uuid4().hex
+
+        env.install(
+            {
+                f"poetry-core; python_version=='{venv_python_version}'",
+                f"{package_one}>=1.0.0; python_version=='0.0'",
+                f"{package_two}>=2.0.0; platform_system=='Mirrors'",
+            }
+        )
+        assert InstalledRepository.load(venv).find_packages(
+            get_dependency("poetry-core")
+        )
+        assert not InstalledRepository.load(venv).find_packages(
+            get_dependency(package_one)
+        )
+
+        assert not InstalledRepository.load(venv).find_packages(
+            get_dependency(package_two)
+        )
+
+
 @pytest.mark.parametrize(
     ("requirements", "exception"),
     [
@@ -70,6 +126,35 @@ def test_isolated_env_install_error(
         env = IsolatedEnv(venv, pool)
         with pytest.raises(exception):
             env.install(requirements)
+
+
+@pytest.mark.parametrize(
+    ("requirements", "constraints", "exception"),
+    [
+        (
+            {"poetry-core==1.5.0"},
+            [("poetry-core", "1.6.0")],
+            IncompatibleConstraintsError,
+        ),
+        ({"black==19.10b0"}, [("attrs", "17.4.0")], SolverProblemError),
+    ],
+)
+def test_isolated_env_install_with_constraints_error(
+    requirements: Collection[str],
+    constraints: list[tuple[str, str]],
+    exception: type[Exception],
+    pool: RepositoryPool,
+) -> None:
+    with ephemeral_environment(Path(sys.executable)) as venv:
+        env = IsolatedEnv(venv, pool)
+        with pytest.raises(exception):
+            env.install(
+                requirements,
+                constraints=[
+                    Dependency(name, version, groups=[CONSTRAINTS_GROUP_NAME])
+                    for name, version in constraints
+                ],
+            )
 
 
 def test_isolated_env_install_failure(

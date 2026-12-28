@@ -14,7 +14,8 @@ menu:
 In package mode, the only required fields are `name` and `version`
 (either in the `project` section or in the `tool.poetry` section).
 Other fields are optional.
-In non-package mode, all fields are optional.
+In non-package mode, the `name` and `version` fields are required
+if using the `project` section.
 
 {{% note %}}
 Run `poetry check` to print warnings about deprecated fields.
@@ -28,22 +29,25 @@ The `project` section of the `pyproject.toml` file according to the
 
 ### name
 
-The name of the package. **Required in package mode**
+The name of the package. **Always required when the `project` section is specified**
 
 This should be a valid name as defined by [PEP 508](https://peps.python.org/pep-0508/#names).
 
 
 ```toml
+[project]
 name = "my-package"
 ```
 
 ### version
 
-The version of the package. **Required in package mode**
+The version of the package. **Always required when the `project` section is specified**
 
 This should be a valid [PEP 440](https://peps.python.org/pep-0440/) string.
 
 ```toml
+[project]
+# ...
 version = "0.1.0"
 ```
 
@@ -65,12 +69,15 @@ version = "1.0"  # base version
 A short description of the package.
 
 ```toml
+[project]
+# ...
 description = "A short description of the package."
 ```
 
 ### license
 
-The license of the package.
+An [SPDX expression](https://packaging.python.org/en/latest/glossary/#term-License-Expression)
+representing the license of the package.
 
 The recommended notation for the most common licenses is (alphabetical):
 
@@ -92,26 +99,51 @@ Optional, but it is highly recommended to supply this.
 More identifiers are listed at the [SPDX Open Source License Registry](https://spdx.org/licenses/).
 
 ```toml
-license = { text = "MIT" }
+[project]
+# ...
+license = "MIT"
 ```
-{{% note %}}
-If your project is proprietary and does not use a specific licence, you can set this value as `Proprietary`.
-{{% /note %}}
 
-You can also specify a license file. However, when doing this the complete license text
-will be added to the metadata and the License classifier cannot be determined
-automatically so that you have to add it manually.
+{{% warning %}}
+Specifying license as a table, e.g. `{ text = "MIT" }` is deprecated.
+If you used to specify a license file, e.g. `{ file = "LICENSE" }`,
+use `license-files` instead.
+{{% /warning %}}
+
+### license-files
+
+A list of glob patterns that match the license files of the package
+relative to the root of the project source tree.
 
 ```toml
-license = { file = "LICENSE" }
+[project]
+# ...
+license-files = [
+    "*-LICENSE",
+    "CONTRIBUTORS",
+    "MY-SPECIAL-LICENSE-DIR/**/*"
+]
 ```
+
+By default, Poetry will include the following files:
+- `LICENSE*`
+- `LICENCE*`
+- `COPYING*`
+- `AUTHORS*`
+- `NOTICE*`
+- `LICENSES/**/*`
+
+{{% note %}}
+The default applies only if the `license-files` field is not specified.
+Specifying an empty list results in no license files being included.
+{{% /note %}}
 
 ### readme
 
 A path to the README file or the content.
 
 ```toml
-[tool.poetry]
+[project]
 # ...
 readme = "README.md"
 ```
@@ -136,6 +168,8 @@ readme = ["docs/README1.md", "docs/README2.md"]
 The Python version requirements of the project.
 
 ```toml
+[project]
+# ...
 requires-python = ">=3.8"
 ```
 
@@ -161,6 +195,8 @@ The authors of the package.
 This is a list of authors and should contain at least one author.
 
 ```toml
+[project]
+# ...
 authors = [
     { name = "Sébastien Eustace", email = "sebastien@eustace.io" },
 ]
@@ -173,6 +209,8 @@ The maintainers of the package.
 This is a list of maintainers and should be distinct from authors.
 
 ```toml
+[project]
+# ...
 maintainers = [
     { name = "John Smith", email = "johnsmith@example.org" },
     { name = "Jane Smith", email = "janesmith@example.org" },
@@ -184,6 +222,8 @@ maintainers = [
 A list of keywords that the package is related to.
 
 ```toml
+[project]
+# ...
 keywords = [ "packaging", "poetry" ]
 ```
 
@@ -192,6 +232,8 @@ keywords = [ "packaging", "poetry" ]
 A list of PyPI [trove classifiers](https://pypi.org/classifiers/) that describe the project.
 
 ```toml
+[project]
+# ...
 classifiers = [
     "Topic :: Software Development :: Build Tools",
     "Topic :: Software Development :: Libraries :: Python Modules"
@@ -199,7 +241,7 @@ classifiers = [
 ```
 
 {{% warning %}}
-Note that suitable classifiers based on your `python` requirement and `license`
+Note that suitable classifiers based on your `python` requirement
 are **not** automatically added for you if you define classifiers statically
 in the `project` section.
 
@@ -225,7 +267,7 @@ classifiers = [
 The URLs of the project.
 
 ```toml
-[tool.poetry.urls]
+[project.urls]
 homepage = "https://python-poetry.org/"
 repository = "https://github.com/python-poetry/poetry"
 documentation = "https://python-poetry.org/docs/"
@@ -236,17 +278,54 @@ If you publish your package on PyPI, they will appear in the `Project Links` sec
 
 ### scripts
 
-This section describes the console scripts that will be installed when installing the package.
+This section describes the **console scripts** (Python
+[entry points](https://packaging.python.org/en/latest/specifications/entry-points/))
+that will be installed when installing the package.
+
+Each entry maps a **command name** to a Python callable using
+`package.module:function`. In practical terms:
+
+* `package` / `module` are import paths (directories and `.py` files under your
+  project, typically matching a layout like `my_package/console.py`)
+* `function` is the callable Poetry should invoke when the command runs
 
 ```toml
 [project.scripts]
 my_package_cli = 'my_package.console:run'
 ```
 
-Here, we will have the `my_package_cli` script installed which will execute the `run` function in the `console` module in the `my_package` package.
+With a project laid out like this:
+
+```text
+my-package/
+├── pyproject.toml
+└── my_package/
+    ├── __init__.py
+    └── console.py      # defines run()
+```
+
+installing the package creates a `my_package_cli` command that calls
+`my_package.console:run`. During development you can run it with
+[`poetry run`]({{< relref "cli#run" >}}):
+
+```bash
+poetry install
+poetry run my_package_cli
+poetry run my_package_cli --help
+```
+
+Pass CLI arguments after the script name; parse them inside your function
+(for example with [`argparse`](https://docs.python.org/3/library/argparse.html)).
 
 {{% note %}}
-When a script is added or updated, run `poetry install` to make them available in the project's virtualenv.
+When a console script (entry point) is added or updated, run `poetry install`
+again so the command wrappers are created/updated in the project's virtualenv.
+This is the canonical place for that requirement; [`poetry run`]({{< relref "cli#run" >}})
+relies on the same step.
+{{% /note %}}
+
+{{% note %}}
+To include a file as a script, use [`tool.poetry.scripts`]({{< relref "#scripts-1" >}}) instead.
 {{% /note %}}
 
 ### gui-scripts
@@ -254,7 +333,7 @@ When a script is added or updated, run `poetry install` to make them available i
 This section describes the GUI scripts that will be installed when installing the package.
 
 ```toml
-[project.scripts]
+[project.gui-scripts]
 my_package_gui = 'my_package.gui:run'
 ```
 
@@ -287,7 +366,7 @@ Which are:
 - `C` - python module import path
 - `D` - the entry point of the plugin (a function or class)
 
-Example (from [`poetry-plugin-export`](http://github.com/python-poetry/poetry-plugin-export)):
+Example (from [`poetry-plugin-export`](https://github.com/python-poetry/poetry-plugin-export)):
 
 ```toml
 [project.entry-points."poetry.application.plugin"]
@@ -299,6 +378,8 @@ export = "poetry_plugin_export.plugins:ExportApplicationPlugin"
 The `dependencies` of the project.
 
 ```toml
+[project]
+# ...
 dependencies = [
     "requests>=2.13.0",
 ]
@@ -339,6 +420,8 @@ Whether Poetry operates in package mode (default) or not.
 See [basic usage]({{< relref "basic-usage#operating-modes" >}}) for more information.
 
 ```toml
+[tool.poetry]
+# ...
 package-mode = false
 ```
 
@@ -352,6 +435,7 @@ This should be a valid name as defined by [PEP 508](https://peps.python.org/pep-
 
 
 ```toml
+[tool.poetry]
 name = "my-package"
 ```
 
@@ -368,6 +452,8 @@ The version of the package. **Required in package mode if not defined in the pro
 This should be a valid [PEP 440](https://peps.python.org/pep-0440/) string.
 
 ```toml
+[tool.poetry]
+# ...
 version = "0.1.0"
 ```
 
@@ -385,6 +471,8 @@ If you would like to use semantic versioning for your project, please see
 A short description of the package.
 
 ```toml
+[tool.poetry]
+# ...
 description = "A short description of the package."
 ```
 
@@ -414,11 +502,10 @@ Optional, but it is highly recommended to supply this.
 More identifiers are listed at the [SPDX Open Source License Registry](https://spdx.org/licenses/).
 
 ```toml
+[tool.poetry]
+# ...
 license = "MIT"
 ```
-{{% note %}}
-If your project is proprietary and does not use a specific licence, you can set this value as `Proprietary`.
-{{% /note %}}
 
 ### authors
 
@@ -429,6 +516,8 @@ The authors of the package.
 This is a list of authors and should contain at least one author. Authors must be in the form `name <email>`.
 
 ```toml
+[tool.poetry]
+# ...
 authors = [
     "Sébastien Eustace <sebastien@eustace.io>",
 ]
@@ -443,6 +532,8 @@ The maintainers of the package.
 This is a list of maintainers and should be distinct from authors. Maintainers may contain an email and be in the form `name <email>`.
 
 ```toml
+[tool.poetry]
+# ...
 maintainers = [
     "John Smith <johnsmith@example.org>",
     "Jane Smith <janesmith@example.org>",
@@ -489,9 +580,11 @@ readme = ["docs/README1.md", "docs/README2.md"]
 
 **Deprecated**: Use `project.urls` instead.
 
-An URL to the website of the project.
+A URL to the website of the project.
 
 ```toml
+[tool.poetry]
+# ...
 homepage = "https://python-poetry.org/"
 ```
 
@@ -499,9 +592,11 @@ homepage = "https://python-poetry.org/"
 
 **Deprecated**: Use `project.urls` instead.
 
-An URL to the repository of the project.
+A URL to the repository of the project.
 
 ```toml
+[tool.poetry]
+# ...
 repository = "https://github.com/python-poetry/poetry"
 ```
 
@@ -509,9 +604,11 @@ repository = "https://github.com/python-poetry/poetry"
 
 **Deprecated**: Use `project.urls` instead.
 
-An URL to the documentation of the project.
+A URL to the documentation of the project.
 
 ```toml
+[tool.poetry]
+# ...
 documentation = "https://python-poetry.org/docs/"
 ```
 
@@ -522,6 +619,8 @@ documentation = "https://python-poetry.org/docs/"
 A list of keywords that the package is related to.
 
 ```toml
+[tool.poetry]
+# ...
 keywords = ["packaging", "poetry"]
 ```
 
@@ -542,19 +641,28 @@ classifiers = [
 Note that Python classifiers are automatically added for you
 and are determined by your `python` requirement.
 
-The `license` property will also set the License classifier automatically.
-
 If you do not want Poetry to automatically add suitable classifiers
-based on the `python` requirement and `license` property,
-use `project.classifiers` instead of this setting.
+based on the `python` requirement, use `project.classifiers` instead of this setting.
 {{% /note %}}
 
 ### packages
 
 A list of packages and modules to include in the final distribution.
 
-If your project structure differs from the standard one supported by `poetry`,
-you can specify the packages you want to include in the final distribution.
+If packages are not automatically detected, you can specify the packages you want
+to include in the final distribution.
+
+{{% note %}}
+Poetry automatically detects a single **module** or **package** whose name matches the
+[normalized](https://packaging.python.org/en/latest/specifications/name-normalization/#name-normalization)
+project name with `-` replaced with `_`.
+
+The detected module or package must be located either:
+
+- at the same level as the `pyproject.toml` file (flat layout), or
+- inside a `src/` directory (src layout).
+
+{{% /note %}}
 
 ```toml
 [tool.poetry]
@@ -587,7 +695,7 @@ packages = [
 ]
 ```
 
-If you want to restrict a package to a specific build format you can specify
+If you want to restrict a package to a specific build format, you can specify
 it by using `format`:
 
 ```toml
@@ -609,6 +717,8 @@ For instance, if you have a package named `my_package` and you want to also incl
 another package named `extra_package`, you will need to specify `my_package` explicitly:
 
 ```toml
+[tool.poetry]
+# ...
 packages = [
     { include = "my_package" },
     { include = "extra_package" },
@@ -621,6 +731,15 @@ Poetry is clever enough to detect Python subpackages.
 
 Thus, you only have to specify the directory where your root package resides.
 {{% /note %}}
+
+{{% warning %}}
+If a VCS is being used, files matched by its ignore settings (for example, by
+`.gitignore` for Git) are excluded from the built distributions even when their
+parent directory is listed under `packages`. This can be surprising if a
+`packages` entry points at generated code or another path that is intentionally
+kept out of version control. To ship such files, add them back via
+[`include`]({{< relref "#exclude-and-include" >}}) with an explicit `format`.
+{{% /warning %}}
 
 ### exclude and include
 
@@ -641,12 +760,6 @@ include = ["CHANGELOG.md"]
 You can explicitly specify to Poetry that a set of globs should be ignored or included for the purposes of packaging.
 The globs specified in the exclude field identify a set of files that are not included when a package is built.
 `include` has priority over `exclude`.
-
-If a VCS is being used for a package, the exclude field will be seeded with the VCS’ ignore settings (`.gitignore` for git for example).
-
-{{% note %}}
-Explicitly declaring entries in `include` will negate VCS' ignore settings.
-{{% /note %}}
 
 You can also specify the formats for which these patterns have to be included, as shown here:
 
@@ -669,6 +782,11 @@ Pay attention to include top level files and directories with common names like
 `CHANGELOG.md`, `LICENSE`, `tests` or `docs` only in sdists and **not** in wheels.
 {{% /warning %}}
 
+If a VCS is being used for a package, the exclude field will be seeded with the VCS’ ignore settings (`.gitignore` for git, for example).
+
+{{% note %}}
+VCS ignore settings can be negated by adding entries in `include`; be sure to explicitly set the `format` as above.
+{{% /note %}}
 
 ### dependencies and dependency groups
 
@@ -696,13 +814,25 @@ If you have multiple repositories configured, you can explicitly tell poetry whe
 requests = { version = "^2.13.0", source = "private" }
 ```
 
-{{% note %}}
-Be aware that declaring the python version for which your package
-is compatible is mandatory:
+You may also specify your project's compatible python versions in this section, instead of or in addition to `project.requires-python`.
 
 ```toml
 [tool.poetry.dependencies]
 python = "^3.7"
+```
+
+{{% note %}}
+If you specify the compatible python versions in both `tool.poetry.dependencies` and in `project.requires-python`, then Poetry will use the information in `tool.poetry.dependencies` for locking, but the python versions must be a subset of those allowed by `project.requires-python`.
+
+For example, the following is invalid and will result in an error, because versions `4.0` and greater are allowed by `tool.poetry.dependencies`, but not by `project.requires-python`.
+
+```toml
+[project]
+# ...
+requires-python = ">=3.8,<4.0"
+
+[tool.poetry.dependencies]
+python = ">=3.8" # not valid!
 ```
 {{% /note %}}
 
@@ -723,7 +853,10 @@ for more information on other keys and specifying version ranges.
 
 ### scripts
 
-**Deprecated**: Use `project.scripts` instead.
+{{% note %}}
+**Deprecated**: Use [`project.scripts`]({{< relref "#scripts" >}}) instead for `console` and `gui` scripts. Use
+`[tool.poetry.scripts]` only for scripts of type `file`.
+{{% /note %}}
 
 This section describes the scripts or executables that will be installed when installing the package
 
@@ -737,6 +870,19 @@ Here, we will have the `my_package_cli` script installed which will execute the 
 {{% note %}}
 When a script is added or updated, run `poetry install` to make them available in the project's virtualenv.
 {{% /note %}}
+
+```toml
+[tool.poetry.scripts]
+my_executable = { reference = "some_binary.exe", type = "file" }
+```
+
+This tells Poetry to include the specified file, relative to your project directory, in distribution builds. It will then be copied to the appropriate installation directory for your operating system when your package is installed.
+
+* On Windows the file is placed in the `Scripts/` directory.
+* On *nix system the file is placed in the `bin/` directory.
+
+In its table form, the value of each script can contain a `reference` and `type`. The supported types are
+`console` and `file`. When the value is a string, it is inferred to be a `console` script.
 
 ### extras
 
@@ -775,7 +921,7 @@ poetry install -E mysql -E pgsql
 
 Any extras you don't specify will be removed. Note this behavior is different from
 [optional dependency groups]({{< relref "managing-dependencies#optional-groups" >}}) not
-selected for install, e.g. those not specified via `install --with`.
+selected for installation, e.g., those not specified via `install --with`.
 
 You can install all extras with the `--all-extras` option:
 
@@ -832,7 +978,7 @@ Which are:
 - `C` - python module import path
 - `D` - the entry point of the plugin (a function or class)
 
-Example (from [`poetry-plugin-export`](http://github.com/python-poetry/poetry-plugin-export)):
+Example (from [`poetry-plugin-export`](https://github.com/python-poetry/poetry-plugin-export)):
 
 ```toml
 [tool.poetry.plugins."poetry.application.plugin"]
@@ -853,7 +999,7 @@ any custom url in the `urls` section.
 
 If you publish your package on PyPI, they will appear in the `Project Links` section.
 
-## `requires-poetry`
+### requires-poetry
 
 A constraint for the Poetry version that is required for this project.
 If you are using a Poetry version that is not allowed by this constraint,
@@ -861,10 +1007,11 @@ an error will be raised.
 
 ```toml
 [tool.poetry]
+# ...
 requires-poetry = ">=2.0"
 ```
 
-## `requires-plugins`
+### requires-plugins
 
 In this section, you can specify that certain plugins are required for your project:
 
@@ -876,13 +1023,35 @@ my-plugin = ">=1.0,<2.0"
 
 See [Project plugins]({{< relref "plugins#project-plugins" >}}) for more information.
 
+### build-constraints
+
+In this section, you can specify additional constraints to apply when creating the build
+environment for a dependency. This is useful if a package does not provide wheels
+(or shall be built from source for other reasons)
+and specifies too loose build requirements (without an upper bound)
+and is not compatible with current versions of one of its build requirements.
+
+For example, if your project depends on `some-package`, which only provides an sdist
+and defines its build requirements as `build-requires = ["setuptools"]`,
+but is incompatible with `setuptools >= 78`, building the package will probably fail
+because per default the latest setuptools will be chosen. In this case, you can
+work around this issue of `some-package` as follows:
+
+```toml
+[tool.poetry.build-constraints]
+some-package = { setuptools = "<78" }
+```
+
+The syntax for specifying constraints is the same as for specifying dependencies
+in the `tool.poetry` section.
+
 ## Poetry and PEP-517
 
 [PEP-517](https://www.python.org/dev/peps/pep-0517/) introduces a standard way
 to define alternative build systems to build a Python project.
 
 Poetry is compliant with PEP-517, by providing a lightweight core library,
-so if you use Poetry to manage your Python project you should reference
+so if you use Poetry to manage your Python project, you should reference
 it in the `build-system` section of the `pyproject.toml` file like so:
 
 ```toml

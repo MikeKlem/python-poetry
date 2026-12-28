@@ -6,9 +6,9 @@ import re
 
 from typing import TYPE_CHECKING
 from typing import Any
-from typing import cast
 
 from cleo.io.null_io import NullIO
+from packaging.utils import NormalizedName
 from packaging.utils import canonicalize_name
 from poetry.core.constraints.version import Version
 from poetry.core.constraints.version import parse_constraint
@@ -23,7 +23,9 @@ from poetry.packages.locker import Locker
 from poetry.plugins.plugin import Plugin
 from poetry.plugins.plugin_manager import PluginManager
 from poetry.poetry import Poetry
+from poetry.pyproject.toml import PyProjectTOML
 from poetry.toml.file import TOMLFile
+from poetry.utils.isolated_build import CONSTRAINTS_GROUP_NAME
 
 
 if TYPE_CHECKING:
@@ -31,8 +33,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from cleo.io.io import IO
+    from poetry.core.packages.dependency import Dependency
     from poetry.core.packages.package import Package
-    from tomlkit.toml_document import TOMLDocument
+    from tomlrt import Document
 
     from poetry.repositories import RepositoryPool
     from poetry.repositories.http_repository import HTTPRepository
@@ -46,6 +49,20 @@ class Factory(BaseFactory):
     Factory class to create various elements needed by Poetry.
     """
 
+    def _ensure_valid_poetry_version(self, cwd: Path | None) -> None:
+        poetry_file = self.locate(cwd)
+        pyproject = PyProjectTOML(path=poetry_file)
+        poetry_config = pyproject.data.get("tool", {}).get("poetry", {})
+
+        if version_str := poetry_config.get("requires-poetry"):
+            version_constraint = parse_constraint(version_str)
+            version = Version.parse(__version__)
+            if not version_constraint.allows(version):
+                raise PoetryError(
+                    f"This project requires Poetry {version_constraint},"
+                    f" but you are using Poetry {version}"
+                )
+
     def create_poetry(
         self,
         cwd: Path | None = None,
@@ -57,16 +74,26 @@ class Factory(BaseFactory):
         if io is None:
             io = NullIO()
 
+        self._ensure_valid_poetry_version(cwd)
+
         base_poetry = super().create_poetry(cwd=cwd, with_groups=with_groups)
 
-        if version_str := base_poetry.local_config.get("requires-poetry"):
-            version_constraint = parse_constraint(version_str)
-            version = Version.parse(__version__)
-            if not version_constraint.allows(version):
-                raise PoetryError(
-                    f"This project requires Poetry {version_constraint},"
-                    f" but you are using Poetry {version}"
+        build_constraints: dict[NormalizedName, list[Dependency]] = {}
+        for name, constraints in base_poetry.local_config.get(
+            "build-constraints", {}
+        ).items():
+            name = canonicalize_name(name)
+            build_constraints[name] = []
+            for dep_name, constraint in constraints.items():
+                _constraints = (
+                    constraint if isinstance(constraint, list) else [constraint]
                 )
+                for _constraint in _constraints:
+                    build_constraints[name].append(
+                        Factory.create_dependency(
+                            dep_name, _constraint, groups=[CONSTRAINTS_GROUP_NAME]
+                        )
+                    )
 
         poetry_file = base_poetry.pyproject_path
         locker = Locker(poetry_file.parent / "poetry.lock", base_poetry.pyproject.data)
@@ -99,7 +126,8 @@ class Factory(BaseFactory):
             base_poetry.package,
             locker,
             config,
-            disable_cache,
+            disable_cache=disable_cache,
+            build_constraints=build_constraints,
         )
 
         poetry.set_pool(
@@ -195,7 +223,11 @@ class Factory(BaseFactory):
                 raise InvalidSourceError(
                     "The PyPI repository cannot be configured with a custom url."
                 )
-            return PyPiRepository(disable_cache=disable_cache, pool_size=pool_size)
+            return PyPiRepository(
+                config=config,
+                disable_cache=disable_cache,
+                pool_size=pool_size,
+            )
 
         try:
             url = source["url"]
@@ -216,17 +248,14 @@ class Factory(BaseFactory):
         )
 
     @classmethod
-    def create_pyproject_from_package(cls, package: Package) -> TOMLDocument:
-        import tomlkit
+    def create_legacy_pyproject_from_package(cls, package: Package) -> Document:
+        from tomlrt import Document
+        from tomlrt import Table
 
         from poetry.utils.dependency_specification import dependency_to_specification
 
-        pyproject: dict[str, Any] = tomlkit.document()
-
-        pyproject["tool"] = tomlkit.table(is_super_table=True)
-
-        content: dict[str, Any] = tomlkit.table()
-        pyproject["tool"]["poetry"] = content
+        pyproject = Document()
+        content = pyproject.ensure_table("tool.poetry")
 
         content["name"] = package.name
         content["version"] = package.version.text
@@ -237,16 +266,20 @@ class Factory(BaseFactory):
         if package.classifiers:
             content["classifiers"] = package.classifiers
 
-        for key, attr in {
-            ("documentation", "documentation_url"),
-            ("repository", "repository_url"),
-            ("homepage", "homepage"),
-            ("maintainers", "maintainers"),
-            ("keywords", "keywords"),
-        }:
-            value = getattr(package, attr, None)
-            if value:
-                content[key] = value
+        if package.documentation_url:
+            content["documentation"] = package.documentation_url
+
+        if package.repository_url:
+            content["repository"] = package.repository_url
+
+        if package.homepage:
+            content["homepage"] = package.homepage
+
+        if package.maintainers:
+            content["maintainers"] = package.maintainers
+
+        if package.keywords:
+            content["keywords"] = package.keywords
 
         readmes = []
 
@@ -262,11 +295,11 @@ class Factory(BaseFactory):
         if readmes:
             content["readme"] = readmes
 
-        optional_dependencies = set()
-        extras_section = None
+        optional_dependencies: set[NormalizedName] = set()
+        extras_section: Table | None = None
 
         if package.extras:
-            extras_section = tomlkit.table()
+            extras_section = Table.section()
 
             for extra in package.extras:
                 _dependencies = []
@@ -276,13 +309,13 @@ class Factory(BaseFactory):
 
                 extras_section[extra] = _dependencies
 
-        optional_dependencies = set(optional_dependencies)
-        dependency_section = content["dependencies"] = tomlkit.table()
+        dependency_section = Table.section()
+        content["dependencies"] = dependency_section
         dependency_section["python"] = package.python_versions
 
         for dep in package.all_requires:
             constraint: DependencySpec | str = dependency_to_specification(
-                dep, tomlkit.inline_table()
+                dep, Table.inline()
             )
 
             if not isinstance(constraint, str):
@@ -299,21 +332,12 @@ class Factory(BaseFactory):
                 if group == MAIN_GROUP:
                     dependency_section[dep.name] = constraint
                 else:
-                    if "group" not in content:
-                        content["group"] = tomlkit.table(is_super_table=True)
-
-                    if group not in content["group"]:
-                        content["group"][group] = tomlkit.table(is_super_table=True)
-
-                    if "dependencies" not in content["group"][group]:
-                        content["group"][group]["dependencies"] = tomlkit.table()
-
-                    content["group"][group]["dependencies"][dep.name] = constraint
+                    content.install(
+                        ("group", group, "dependencies", dep.name), constraint
+                    )
 
         if extras_section:
             content["extras"] = extras_section
-
-        pyproject = cast("TOMLDocument", pyproject)
 
         return pyproject
 
@@ -324,7 +348,9 @@ class Factory(BaseFactory):
         results = super().validate(toml_data, strict)
         poetry_config = toml_data["tool"]["poetry"]
 
-        results["errors"].extend(validate_object(poetry_config))
+        results["errors"].extend(
+            [e.replace("data.", "tool.poetry.") for e in validate_object(poetry_config)]
+        )
 
         # A project should not depend on itself.
         # TODO: consider [project.dependencies] and [project.optional-dependencies]

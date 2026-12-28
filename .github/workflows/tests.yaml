@@ -13,6 +13,8 @@ defaults:
   run:
     shell: bash
 
+permissions: {}
+
 jobs:
   changes:
     name: Detect changed files
@@ -23,9 +25,11 @@ jobs:
       src: ${{ steps.changes.outputs.src }}
       tests: ${{ steps.changes.outputs.tests }}
     steps:
-      - uses: actions/checkout@0ad4b8fadaa221de15dcec353f45205ec38ea70b # v4.1.4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3.0.2
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: changes
         with:
           filters: |
@@ -54,9 +58,11 @@ jobs:
     if: needs.changes.outputs.project == 'true'
     needs: changes
     steps:
-      - uses: actions/checkout@0ad4b8fadaa221de15dcec353f45205ec38ea70b # v4.1.4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: ./.github/actions/bootstrap-poetry
+      - uses: $/.github/actions/bootstrap-poetry
 
       - run: poetry check --lock
 
@@ -66,7 +72,9 @@ jobs:
     if: needs.changes.outputs.project == 'true'
     needs: lockfile
     steps:
-      - uses: actions/checkout@0ad4b8fadaa221de15dcec353f45205ec38ea70b # v4.1.4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - run: pipx run build
 
@@ -74,7 +82,7 @@ jobs:
 
       - run: pipx install --suffix=@build dist/*.whl
 
-      - uses: ./.github/actions/bootstrap-poetry
+      - uses: $/.github/actions/bootstrap-poetry
 
       # Smoke test: confirm the version of the installed wheel matches the project.
       - run: poetry@build --version | grep $(poetry version --short)
@@ -85,11 +93,13 @@ jobs:
     if: needs.changes.outputs.fixtures-pypi == 'true'
     needs: changes
     steps:
-      - uses: actions/checkout@0ad4b8fadaa221de15dcec353f45205ec38ea70b # v4.1.4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: ./.github/actions/bootstrap-poetry
+      - uses: $/.github/actions/bootstrap-poetry
 
-      - uses: ./.github/actions/poetry-install
+      - uses: $/.github/actions/poetry-install
         with:
           args: --only main,test
 
@@ -99,7 +109,7 @@ jobs:
 
   tests-matrix:
     # Use this matrix with multiple jobs defined in a reusable workflow:
-    uses: ./.github/workflows/.tests-matrix.yaml
+    uses: $/.github/workflows/.tests-matrix.yaml
     name: "${{ matrix.os.name }} (Python ${{ matrix.python-version }})"
     if: '!failure()'
     needs:
@@ -111,24 +121,22 @@ jobs:
       run-mypy: ${{ needs.changes.outputs.tests == 'true' }}
       run-pytest: ${{ needs.changes.outputs.tests == 'true' }}
       run-pytest-export: ${{ needs.changes.outputs.src == 'true' }}
-    secrets: inherit
+    secrets: inherit  # zizmor: ignore[secrets-inherit]
     strategy:
       matrix:
         os:
           - name: Ubuntu
-            image: ubuntu-22.04
-          - name: macOS x86_64
-            image: macos-13
+            image: ubuntu-24.04
           - name: Windows
-            image: windows-2022
+            image: windows-2025
           - name: macOS aarch64
-            image: macos-14
+            image: macos-15
         python-version:
-          - "3.9"
-          - "3.10"
           - "3.11"
           - "3.12"
           - "3.13"
+          - "3.14"
+          - "3.15"
       fail-fast: false
 
   status:

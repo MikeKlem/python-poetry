@@ -27,6 +27,8 @@
     "home_page": "http://www.sqlalchemy.org",
     "keywords": "",
     "license": "MIT License",
+    "license_expression": null,
+    "license_files": null,
     "maintainer": "",
     "maintainer_email": "",
     "name": "SQLAlchemy",
@@ -46,9 +48,23 @@
     "yanked_reason": null
   },
   "last_serial": 0,
+  "ownership": {
+    "organization": "sqlalchemy",
+    "roles": [
+      {
+        "role": "Owner",
+        "user": "CaselIT"
+      },
+      {
+        "role": "Owner",
+        "user": "zzzeek"
+      }
+    ]
+  },
   "urls": [
     {
       "comment_text": "",
+      "core-metadata": false,
       "digests": {
         "md5": "4a2617b5254748828d09349fc4eff6bd",
         "sha256": "b5a127599b3f27847fba6119de0fcb70832a8041b103701a708b7c7d044faa38"

@@ -11,6 +11,7 @@ from poetry.toml import TOMLFile
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
     from cleo.testers.command_tester import CommandTester
     from pytest_mock import MockerFixture
@@ -43,6 +44,22 @@ def poetry_with_up_to_date_lockfile(
         yield Factory().create_poetry(cwd)
 
 
+@pytest.fixture
+def poetry_with_pypi_reference(
+    set_project_context: SetProjectContext,
+) -> Iterator[Poetry]:
+    with set_project_context("pypi_reference", in_place=False) as cwd:
+        yield Factory().create_poetry(cwd)
+
+
+@pytest.fixture
+def poetry_with_invalid_pyproject(
+    set_project_context: SetProjectContext,
+) -> Iterator[Poetry]:
+    with set_project_context("invalid_pyproject", in_place=False) as cwd:
+        yield Factory().create_poetry(cwd)
+
+
 @pytest.fixture()
 def tester(
     command_tester_factory: CommandTesterFactory, poetry_simple_project: Poetry
@@ -60,15 +77,26 @@ All set!
     assert tester.io.fetch_output() == expected
 
 
+@pytest.mark.parametrize(
+    ["args", "expected_status"],
+    [
+        ([], 0),
+        (["--strict"], 1),
+    ],
+)
 def test_check_valid_legacy(
-    mocker: MockerFixture, tester: CommandTester, fixture_dir: FixtureDirGetter
+    args: list[str],
+    expected_status: int,
+    mocker: MockerFixture,
+    tester: CommandTester,
+    fixture_dir: FixtureDirGetter,
 ) -> None:
     mocker.patch(
         "poetry.poetry.Poetry.file",
         return_value=TOMLFile(fixture_dir("simple_project_legacy") / "pyproject.toml"),
         new_callable=mocker.PropertyMock,
     )
-    tester.execute()
+    tester.execute(" ".join(args))
 
     expected = (
         "Warning: [tool.poetry.name] is deprecated. Use [project.name] instead.\n"
@@ -109,26 +137,45 @@ def test_check_valid_legacy(
     )
 
     assert tester.io.fetch_error() == expected
+    assert tester.status_code == expected_status
 
 
-def test_check_invalid(
+def test_check_invalid_dep_name_same_as_project_name(
     mocker: MockerFixture, tester: CommandTester, fixture_dir: FixtureDirGetter
 ) -> None:
     mocker.patch(
         "poetry.poetry.Poetry.file",
-        return_value=TOMLFile(fixture_dir("invalid_pyproject") / "pyproject.toml"),
+        return_value=TOMLFile(
+            fixture_dir("invalid_pyproject_dep_name") / "pyproject.toml"
+        ),
         new_callable=mocker.PropertyMock,
     )
-
-    tester.execute("--lock")
+    tester.execute("")
 
     expected = """\
 Error: Project name (invalid) is same as one of its dependencies
+"""
+
+    assert tester.io.fetch_error() == expected
+
+
+def test_check_invalid(
+    tester: CommandTester,
+    fixture_dir: FixtureDirGetter,
+    command_tester_factory: CommandTesterFactory,
+    poetry_with_invalid_pyproject: Poetry,
+) -> None:
+    tester = command_tester_factory("check", poetry=poetry_with_invalid_pyproject)
+    tester.execute("--lock")
+
+    expected = """\
 Error: Unrecognized classifiers: ['Intended Audience :: Clowns'].
 Error: Declared README file does not exist: never/exists.md
 Error: Invalid source "not-exists" referenced in dependencies.
 Error: Invalid source "not-exists2" referenced in dependencies.
 Error: poetry.lock was not found.
+Warning: [project.license] is not a valid SPDX expression.\
+ This is deprecated and will raise an error in the future.
 Warning: A wildcard Python dependency is ambiguous.\
  Consider specifying a more explicit one.
 Warning: The "pendulum" dependency specifies the "allows-prereleases" property,\
@@ -226,7 +273,7 @@ def test_check_lock_outdated(
     status_code = tester.execute(options)
     expected = (
         "Error: pyproject.toml changed significantly since poetry.lock was last generated. "
-        "Run `poetry lock [--no-update]` to fix the lock file.\n"
+        "Run `poetry lock` to fix the lock file.\n"
     )
 
     assert tester.io.fetch_error() == expected
@@ -254,3 +301,164 @@ def test_check_lock_up_to_date(
 
     # exit with an error
     assert status_code == 0
+
+
+def test_check_does_not_error_on_pypi_reference(
+    command_tester_factory: CommandTesterFactory,
+    poetry_with_pypi_reference: Poetry,
+) -> None:
+    tester = command_tester_factory("check", poetry=poetry_with_pypi_reference)
+    status_code = tester.execute("")
+
+    assert tester.io.fetch_output() == "All set!\n"
+    assert status_code == 0
+
+
+@pytest.fixture(params=["project_str", "project_dict", "poetry_str", "poetry_array"])
+def pyproject_with_readme_file(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
+    pyproject_content = """\
+[project]
+name = "test"
+version = "1.0.0"
+"""
+    if request.param == "project_str":
+        pyproject_content += 'readme = "README.md"\n'
+
+    elif request.param == "project_dict":
+        pyproject_content += (
+            'readme = { file = "README.md", content-type = "text/markdown" }\n'
+        )
+    elif request.param == "poetry_str":
+        pyproject_content += """
+[tool.poetry]
+readme = "README.md"
+"""
+    elif request.param == "poetry_array":
+        pyproject_content += """
+[tool.poetry]
+readme = ["README.md"]
+"""
+    else:
+        raise ValueError(f"Unknown readme type: {request.param}")
+    pyproject_path = tmp_path / "pyproject.toml"
+    pyproject_path.write_text(pyproject_content, encoding="utf-8")
+    return pyproject_path
+
+
+@pytest.mark.parametrize("readme_exists", [True, False])
+def test_check_readme_file_exists(
+    mocker: MockerFixture,
+    tester: CommandTester,
+    fixture_dir: FixtureDirGetter,
+    tmp_path: Path,
+    pyproject_with_readme_file: Path,
+    readme_exists: bool,
+) -> None:
+    if readme_exists:
+        readme_path = tmp_path / "README.md"
+        readme_path.write_text("README", encoding="utf-8")
+
+    mocker.patch(
+        "poetry.poetry.Poetry.file",
+        return_value=TOMLFile(pyproject_with_readme_file),
+        new_callable=mocker.PropertyMock,
+    )
+    result = tester.execute()
+
+    if readme_exists:
+        assert result == 0
+        assert "Declared README file does not exist" not in tester.io.fetch_error()
+    else:
+        assert result == 1
+        assert (
+            "Declared README file does not exist: README.md" in tester.io.fetch_error()
+        )
+
+
+@pytest.fixture(params=["project_str", "project_dict", "poetry_str", "poetry_array"])
+def pyproject_with_empty_readme_file(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> Path:
+    pyproject_content = """\
+[project]
+name = "test"
+version = "1.0.0"
+"""
+    if request.param == "project_str":
+        pyproject_content += 'readme = ""\n'
+
+    elif request.param == "project_dict":
+        pyproject_content += 'readme = { file = "", content-type = "text/markdown" }\n'
+    elif request.param == "poetry_str":
+        pyproject_content += """
+[tool.poetry]
+readme = ""
+"""
+    elif request.param == "poetry_array":
+        pyproject_content += """
+[tool.poetry]
+readme = [""]
+"""
+    else:
+        raise ValueError(f"Unknown readme type: {request.param}")
+    pyproject_path = tmp_path / "pyproject.toml"
+    pyproject_path.write_text(pyproject_content, encoding="utf-8")
+    return pyproject_path
+
+
+def test_check_project_readme_as_text(
+    mocker: MockerFixture,
+    tester: CommandTester,
+    fixture_dir: FixtureDirGetter,
+    tmp_path: Path,
+) -> None:
+    pyproject_content = """[project]
+name = "test"
+version = "1.0.0"
+readme = { content-type = "text/markdown", text = "README" }
+"""
+    pyproject_path = tmp_path / "pyproject.toml"
+    pyproject_path.write_text(pyproject_content, encoding="utf-8")
+
+    mocker.patch(
+        "poetry.poetry.Poetry.file",
+        return_value=TOMLFile(pyproject_path),
+        new_callable=mocker.PropertyMock,
+    )
+    result = tester.execute()
+
+    assert result == 0
+    assert "Declared README file does not exist" not in tester.io.fetch_error()
+
+
+def test_check_poetry_readme_multiple(
+    mocker: MockerFixture,
+    tester: CommandTester,
+    fixture_dir: FixtureDirGetter,
+    tmp_path: Path,
+) -> None:
+    pyproject_content = """[project]
+name = "test"
+version = "1.0.0"
+dynamic = ["readme"]
+
+[tool.poetry]
+readme = ["README1.md", "README2.md", "README3.md", "README4.md"]
+"""
+    pyproject_path = tmp_path / "pyproject.toml"
+    pyproject_path.write_text(pyproject_content, encoding="utf-8")
+    (tmp_path / "README2.md").write_text("README 2", encoding="utf-8")
+    (tmp_path / "README3.md").write_text("README 3", encoding="utf-8")
+
+    mocker.patch(
+        "poetry.poetry.Poetry.file",
+        return_value=TOMLFile(pyproject_path),
+        new_callable=mocker.PropertyMock,
+    )
+    result = tester.execute()
+
+    assert result == 1
+    assert tester.io.fetch_error() == (
+        "Error: Declared README file does not exist: README1.md\n"
+        "Error: Declared README file does not exist: README4.md\n"
+    )

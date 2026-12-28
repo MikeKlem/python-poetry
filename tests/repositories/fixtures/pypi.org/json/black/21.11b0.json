@@ -32,6 +32,8 @@
     "home_page": "https://github.com/psf/black",
     "keywords": "automation formatter yapf autopep8 pyfmt gofmt rustfmt",
     "license": "MIT",
+    "license_expression": null,
+    "license_files": null,
     "maintainer": "",
     "maintainer_email": "",
     "name": "black",
@@ -69,9 +71,37 @@
     "yanked_reason": "Broken regex dependency. Use 21.11b1 instead."
   },
   "last_serial": 0,
+  "ownership": {
+    "organization": null,
+    "roles": [
+      {
+        "role": "Owner",
+        "user": "JelleZijlstra"
+      },
+      {
+        "role": "Owner",
+        "user": "ambv"
+      },
+      {
+        "role": "Owner",
+        "user": "cooperlees"
+      },
+      {
+        "role": "Owner",
+        "user": "willingc"
+      },
+      {
+        "role": "Owner",
+        "user": "zsolzsol"
+      }
+    ]
+  },
   "urls": [
     {
       "comment_text": "",
+      "core-metadata": {
+        "sha256": "edd8e8e0803d2df231a1a3ccb2717b294d24bf1e58c18bbf5d1e3fbb96d31d99"
+      },
       "digests": {
         "md5": "92942a9efabf8e321a11360667ad2494",
         "sha256": "38f6ad54069912caf2fa2d4f25d0c5dedef4b2338a0cb545dbe2fdf54a6a8891"
@@ -92,6 +122,7 @@
     },
     {
       "comment_text": "",
+      "core-metadata": false,
       "digests": {
         "md5": "f01267bf2613f825dd6684629c1c829e",
         "sha256": "f23c482185d842e2f19d506e55c004061167e3c677c063ecd721042c62086ada"

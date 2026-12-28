@@ -11,6 +11,7 @@ from cleo.io.buffered_io import BufferedIO
 from cleo.io.null_io import NullIO
 from packaging.utils import canonicalize_name
 
+from poetry.exceptions import PoetryError
 from poetry.factory import Factory
 from poetry.publishing.publisher import Publisher
 
@@ -50,6 +51,8 @@ def test_publish_can_publish_to_given_repository(
     config: Config,
     fixture_name: str,
 ) -> None:
+    uploader_version = "1.2.3+test"
+    mocker.patch("poetry.publishing.uploader.Uploader.version", uploader_version)
     uploader_auth = mocker.patch("poetry.publishing.uploader.Uploader.auth")
     uploader_upload = mocker.patch("poetry.publishing.uploader.Uploader.upload")
 
@@ -62,6 +65,9 @@ def test_publish_can_publish_to_given_repository(
 
     mocker.patch("poetry.config.config.Config.create", return_value=config)
     poetry = Factory().create_poetry(fixture_dir(fixture_name))
+    # Normally both versions are equal, but we want to check that the correct version
+    # is displayed in the output if they are different.
+    assert poetry.package.version != uploader_version
 
     io = BufferedIO()
     publisher = Publisher(poetry, io)
@@ -74,7 +80,7 @@ def test_publish_can_publish_to_given_repository(
         {"cert": True, "client_cert": None, "dry_run": False, "skip_existing": False},
     ]
     project_name = canonicalize_name(fixture_name)
-    assert f"Publishing {project_name} (1.2.3) to foo" in io.fetch_output()
+    assert f"Publishing {project_name} ({uploader_version}) to foo" in io.fetch_output()
 
 
 def test_publish_raises_error_for_undefined_repository(
@@ -87,8 +93,30 @@ def test_publish_raises_error_for_undefined_repository(
     )
     publisher = Publisher(poetry, NullIO())
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(PoetryError) as excinfo:
         publisher.publish("my-repo", None, None)
+
+    assert str(excinfo.value) == (
+        "The repository 'my-repo' is not defined. Please set it with "
+        "`poetry config repositories.my-repo <url>`."
+    )
+
+
+def test_publish_raises_error_for_repository_without_url(
+    fixture_dir: FixtureDirGetter, config: Config
+) -> None:
+    poetry = Factory().create_poetry(fixture_dir("sample_project"))
+    poetry._config = config
+    poetry.config.merge({"repositories": {"my-repo": {}}})
+    publisher = Publisher(poetry, NullIO())
+
+    with pytest.raises(PoetryError) as excinfo:
+        publisher.publish("my-repo", None, None)
+
+    assert str(excinfo.value) == (
+        "The repository 'my-repo' is missing a url. Please set it with "
+        "`poetry config repositories.my-repo <url>`."
+    )
 
 
 def assert_publish_uses_token_if_it_exists(
@@ -205,3 +233,46 @@ def test_publish_read_from_environment_variable(
         ("https://foo.bar",),
         {"cert": True, "client_cert": None, "dry_run": False, "skip_existing": False},
     ]
+
+
+@pytest.mark.parametrize(
+    ("configured_url", "expected_url"),
+    [
+        # Missing trailing slash — should be added
+        ("https://test.pypi.org/legacy", "https://test.pypi.org/legacy/"),
+        # Already has trailing slash — should not double up
+        ("https://test.pypi.org/legacy/", "https://test.pypi.org/legacy/"),
+        # Non-legacy URL — should be unchanged
+        ("https://test.pypi.org/simple", "https://test.pypi.org/simple"),
+    ],
+)
+def test_publish_normalizes_legacy_repository_url(
+    fixture_dir: FixtureDirGetter,
+    mocker: MockerFixture,
+    config: Config,
+    configured_url: str,
+    expected_url: str,
+) -> None:
+    uploader_auth = mocker.patch("poetry.publishing.uploader.Uploader.auth")
+    uploader_upload = mocker.patch("poetry.publishing.uploader.Uploader.upload")
+
+    poetry = Factory().create_poetry(fixture_dir("sample_project"))
+    poetry._config = config
+    poetry.config.merge(
+        {
+            "repositories": {"testpypi": {"url": configured_url}},
+            "http-basic": {"testpypi": {"username": "foo", "password": "bar"}},
+        }
+    )
+
+    publisher = Publisher(poetry, NullIO())
+    publisher.publish("testpypi", None, None)
+
+    uploader_auth.assert_called_once_with("foo", "bar")
+    uploader_upload.assert_called_once_with(
+        expected_url,
+        cert=True,
+        client_cert=None,
+        dry_run=False,
+        skip_existing=False,
+    )

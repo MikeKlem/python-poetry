@@ -7,12 +7,13 @@ from typing import Any
 import pytest
 
 from cleo.io.buffered_io import BufferedIO
-from deepdiff import DeepDiff
 from packaging.utils import canonicalize_name
 from poetry.core.constraints.version import Version
 from poetry.core.constraints.version import parse_constraint
+from poetry.core.packages.dependency import Dependency
 from poetry.core.packages.package import Package
 from poetry.core.packages.vcs_dependency import VCSDependency
+from tomlrt import Table
 
 from poetry.__version__ import __version__
 from poetry.exceptions import PoetryError
@@ -164,7 +165,7 @@ def test_create_pyproject_from_package(
     poetry = Factory().create_poetry(fixture_dir(project))
     package = poetry.package
 
-    pyproject: dict[str, Any] = Factory.create_pyproject_from_package(package)
+    pyproject: dict[str, Any] = Factory.create_legacy_pyproject_from_package(package)
 
     result = pyproject["tool"]["poetry"]
     expected = poetry.pyproject.poetry_config
@@ -172,10 +173,12 @@ def test_create_pyproject_from_package(
     # Extras are normalized as they are read.
     extras = expected.pop("extras", None)
     if extras is not None:
-        normalized_extras = {
-            canonicalize_name(extra): dependencies
-            for extra, dependencies in extras.items()
-        }
+        normalized_extras = Table.section(
+            {
+                canonicalize_name(extra): dependencies
+                for extra, dependencies in extras.items()
+            }
+        )
         expected["extras"] = normalized_extras
 
     # packages do not support this at present
@@ -187,7 +190,7 @@ def test_create_pyproject_from_package(
         if not expected[section]:
             expected.pop(section)
 
-    assert not DeepDiff(expected, result)
+    assert result == expected
 
 
 def test_create_poetry_with_packages_and_includes(
@@ -198,25 +201,25 @@ def test_create_poetry_with_packages_and_includes(
     package = poetry.package
 
     assert package.packages == [
-        {"include": "extra_dir/**/*.py"},
-        {"include": "extra_dir/**/*.py"},
-        {"include": "my_module.py"},
-        {"include": "package_with_include"},
-        {"include": "tests", "format": "sdist"},
+        {"include": "extra_dir/**/*.py", "format": ["sdist", "wheel"]},
+        {"include": "extra_dir/**/*.py", "format": ["sdist", "wheel"]},
+        {"include": "my_module.py", "format": ["sdist", "wheel"]},
+        {"include": "package_with_include", "format": ["sdist", "wheel"]},
+        {"include": "tests", "format": ["sdist"]},
         {"include": "for_wheel_only", "format": ["wheel"]},
-        {"include": "src_package", "from": "src"},
+        {"include": "src_package", "from": "src", "format": ["sdist", "wheel"]},
     ]
 
     assert package.include in (
         # with https://github.com/python-poetry/poetry-core/pull/773
         [
-            {"path": "extra_dir/vcs_excluded.txt"},
-            {"path": "notes.txt"},
+            {"path": "extra_dir/vcs_excluded.txt", "format": ["sdist", "wheel"]},
+            {"path": "notes.txt", "format": ["sdist"]},
         ],
         # without https://github.com/python-poetry/poetry-core/pull/773
         [
-            {"path": "extra_dir/vcs_excluded.txt", "format": []},
-            {"path": "notes.txt", "format": []},
+            {"path": "extra_dir/vcs_excluded.txt", "format": ["sdist"]},
+            {"path": "notes.txt", "format": ["sdist"]},
         ],
     )
 
@@ -250,6 +253,17 @@ def test_create_poetry_version_ok(fixture_dir: FixtureDirGetter) -> None:
 def test_create_poetry_version_not_ok(fixture_dir: FixtureDirGetter) -> None:
     with pytest.raises(PoetryError) as e:
         Factory().create_poetry(fixture_dir("self_version_not_ok"))
+    assert (
+        str(e.value)
+        == f"This project requires Poetry <1.2, but you are using Poetry {__version__}"
+    )
+
+
+def test_create_poetry_check_version_before_validation(
+    fixture_dir: FixtureDirGetter,
+) -> None:
+    with pytest.raises(PoetryError) as e:
+        Factory().create_poetry(fixture_dir("self_version_not_ok_invalid_config"))
     assert (
         str(e.value)
         == f"This project requires Poetry <1.2, but you are using Poetry {__version__}"
@@ -381,6 +395,29 @@ def test_poetry_with_pypi_explicit_only(
     assert str(e.value) == "At least one source must not be configured as 'explicit'."
 
 
+def test_poetry_with_build_constraints(fixture_dir: FixtureDirGetter) -> None:
+    poetry = Factory().create_poetry(fixture_dir("build_constraints"))
+    assert set(poetry.build_constraints) == {
+        "legacy-lib",
+        "no-constraints",
+        "c-ext-lib",
+    }
+    assert poetry.build_constraints[canonicalize_name("legacy-lib")] == [
+        Dependency("setuptools", "<75")
+    ]
+    assert poetry.build_constraints[canonicalize_name("no-constraints")] == []
+    assert poetry.build_constraints[canonicalize_name("c-ext-lib")] == [
+        Dependency("Cython", "<3.1"),
+        Dependency("setuptools", ">=60,<75"),
+        Dependency("setuptools", ">=75"),
+    ]
+
+
+def test_poetry_with_empty_build_constraints(fixture_dir: FixtureDirGetter) -> None:
+    poetry = Factory().create_poetry(fixture_dir("build_constraints_empty"))
+    assert set(poetry.build_constraints) == set()
+
+
 def test_validate(fixture_dir: FixtureDirGetter) -> None:
     complete = TOMLFile(fixture_dir("complete.toml"))
     pyproject: dict[str, Any] = complete.read()
@@ -392,20 +429,24 @@ def test_validate_fails(fixture_dir: FixtureDirGetter) -> None:
     complete = TOMLFile(fixture_dir("complete.toml"))
     pyproject: dict[str, Any] = complete.read()
     pyproject["tool"]["poetry"]["this key is not in the schema"] = ""
+    pyproject["tool"]["poetry"]["source"] = {}
 
-    expected = (
-        "Additional properties are not allowed "
-        "('this key is not in the schema' was unexpected)"
-    )
+    expected = [
+        "tool.poetry.source must be array",
+        (
+            "Additional properties are not allowed "
+            "('this key is not in the schema' was unexpected)"
+        ),
+    ]
 
-    assert Factory.validate(pyproject) == {"errors": [expected], "warnings": []}
+    assert Factory.validate(pyproject) == {"errors": expected, "warnings": []}
 
 
 def test_create_poetry_fails_on_invalid_configuration(
     fixture_dir: FixtureDirGetter,
 ) -> None:
     with pytest.raises(RuntimeError) as e:
-        Factory().create_poetry(fixture_dir("invalid_pyproject"))
+        Factory().create_poetry(fixture_dir("invalid_pyproject_dep_name"))
 
     expected = """\
 The Poetry configuration is invalid:

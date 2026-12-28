@@ -7,33 +7,34 @@ import logging
 import tempfile
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 from typing import Any
 
 import pkginfo
 
-from build import BuildBackendException
 from poetry.core.constraints.version import Version
 from poetry.core.factory import Factory
 from poetry.core.packages.dependency import Dependency
 from poetry.core.packages.package import Package
+from poetry.core.packages.utils.utils import splitext
 from poetry.core.pyproject.toml import PyProjectTOML
 from poetry.core.utils.helpers import parse_requires
-from poetry.core.utils.helpers import temporary_directory
 from poetry.core.version.markers import InvalidMarkerError
 from poetry.core.version.requirements import InvalidRequirementError
 
 from poetry.utils.helpers import extractall
+from poetry.utils.isolated_build import IsolatedBuildBackendError
 from poetry.utils.isolated_build import isolated_builder
 
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from collections.abc import Mapping
     from collections.abc import Sequence
 
     from packaging.metadata import RawMetadata
     from packaging.utils import NormalizedName
+    from poetry.core.packages.package import PackageFile
     from poetry.core.packages.project_package import ProjectPackage
 
 
@@ -57,7 +58,7 @@ class PackageInfo:
         summary: str | None = None,
         requires_dist: list[str] | None = None,
         requires_python: str | None = None,
-        files: Sequence[Mapping[str, str]] | None = None,
+        files: Sequence[PackageFile] | None = None,
         yanked: str | bool = False,
         cache_version: str | None = None,
     ) -> None:
@@ -114,10 +115,7 @@ class PackageInfo:
         return cls(cache_version=cache_version, **data)
 
     def to_package(
-        self,
-        name: str | None = None,
-        extras: list[str] | None = None,
-        root_dir: Path | None = None,
+        self, name: str | None = None, root_dir: Path | None = None
     ) -> Package:
         """
         Create a new `poetry.core.packages.package.Package` instance using metadata from
@@ -125,14 +123,13 @@ class PackageInfo:
 
         :param name: Name to use for the package, if not specified name from this
             instance is used.
-        :param extras: Extras to activate for this package.
         :param root_dir:  Optional root directory to use for the package. If set,
             dependency strings will be parsed relative to this directory.
         """
         name = name or self.name
 
         if not name:
-            raise RuntimeError("Unable to create package with no name")
+            raise RuntimeError(f"Unable to create package with no name for {root_dir}")
 
         if not self.version:
             # The version could not be determined, so we raise an error since it is
@@ -265,9 +262,13 @@ class PackageInfo:
 
         :param dist: The distribution instance to parse information from.
         """
-        if dist.metadata_version not in pkginfo.distribution.HEADER_ATTRS:
-            # This check can be replaced once upstream implements strict parsing
-            # https://bugs.launchpad.net/pkginfo/+bug/2058697
+        # If the METADATA version is greater than the highest supported version,
+        # pkginfo prints a warning and tries to parse the fields from the highest
+        # known version. Assuming that METADATA versions adhere to semver,
+        # this should be safe for minor updates.
+        if not dist.metadata_version or dist.metadata_version.split(".")[0] not in {
+            v.split(".")[0] for v in pkginfo.distribution.HEADER_ATTRS
+        }:
             raise ValueError(f"Unknown metadata version: {dist.metadata_version}")
 
         requirements = cls._requirements_from_distribution(dist)
@@ -306,17 +307,10 @@ class PackageInfo:
 
         # Still not dependencies found
         # So, we unpack and introspect
-        suffix = path.suffix
+        _, suffix = splitext(path)
         zip = suffix == ".zip"
 
-        if suffix == ".bz2":
-            suffixes = path.suffixes
-            if len(suffixes) > 1 and suffixes[-2] == ".tar":
-                suffix = ".tar.bz2"
-        elif not zip:
-            suffix = ".tar.gz"
-
-        with temporary_directory() as tmp_str:
+        with TemporaryDirectory(ignore_cleanup_errors=True) as tmp_str:
             tmp = Path(tmp_str)
             extractall(source=path, dest=tmp, zip=zip)
 
@@ -326,7 +320,7 @@ class PackageInfo:
             if len(elements) == 1 and elements[0].is_dir():
                 sdist_dir = elements[0]
             else:
-                sdist_dir = tmp / path.name.rstrip(suffix)
+                sdist_dir = tmp / path.name.removesuffix(suffix)
                 if not sdist_dir.is_dir():
                     sdist_dir = tmp
 
@@ -532,7 +526,7 @@ def get_pep517_metadata(path: Path) -> PackageInfo:
     """
     info = None
 
-    with tempfile.TemporaryDirectory() as dist:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as dist:
         try:
             dest = Path(dist)
 
@@ -540,9 +534,8 @@ def get_pep517_metadata(path: Path) -> PackageInfo:
                 builder.metadata_path(dest)
 
             info = PackageInfo.from_metadata_directory(dest)
-        except BuildBackendException as e:
-            logger.debug("PEP517 build failed: %s", e)
-            raise PackageInfoError(path, e, "PEP517 build failed")
+        except IsolatedBuildBackendError as e:
+            raise PackageInfoError(path, str(e)) from None
 
     if info:
         return info

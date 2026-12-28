@@ -29,6 +29,11 @@ class CheckCommand(Command):
             "Checks that <comment>poetry.lock</> exists for the current"
             " version of <comment>pyproject.toml</>.",
         ),
+        option(
+            "strict",
+            None,
+            "Fail if check reports warnings.",
+        ),
     ]
 
     def _validate_classifiers(
@@ -83,18 +88,19 @@ class CheckCommand(Command):
 
     def _validate_readme(self, readme: str | list[str], poetry_file: Path) -> list[str]:
         """Check existence of referenced readme files"""
-
         readmes = [readme] if isinstance(readme, str) else readme
 
         errors = []
         for name in readmes:
-            if not (poetry_file.parent / name).exists():
+            if not name:
+                errors.append("Declared README file is an empty string.")
+            elif not (poetry_file.parent / name).exists():
                 errors.append(f"Declared README file does not exist: {name}")
         return errors
 
     def _validate_dependencies_source(self, config: dict[str, Any]) -> list[str]:
         """Check dependencies's source are valid"""
-        sources = {k["name"] for k in config.get("source", [])}
+        sources = {repository.name for repository in self.poetry.pool.all_repositories}
 
         dependency_declarations: list[
             dict[str, str | dict[str, str] | list[dict[str, str]]]
@@ -144,12 +150,29 @@ class CheckCommand(Command):
         check_result["errors"].extend(errors)
         check_result["warnings"].extend(warnings)
 
-        # Validate readme (files must exist)
-        # TODO: consider [project.readme] as well
-        if "readme" in poetry_config:
-            errors = self._validate_readme(poetry_config["readme"], poetry_file)
-            check_result["errors"].extend(errors)
+        readme_errors = []
 
+        # Check poetry readme
+        if "readme" in poetry_config:
+            readme_errors += self._validate_readme(poetry_config["readme"], poetry_file)
+
+        project_readme = project.get("readme")
+        if project_readme is not None:
+            if isinstance(project_readme, dict):
+                readme_path = project_readme.get("file")
+                if readme_path is not None:
+                    readme_errors += self._validate_readme(readme_path, poetry_file)
+            elif isinstance(project_readme, str):
+                readme_errors += self._validate_readme(project_readme, poetry_file)
+            else:
+                # should not happen due to prior schema validation, but just in case
+                readme_errors.append(
+                    f"Invalid format for [project.readme]: {project_readme!r}"
+                )
+
+        check_result["errors"].extend(readme_errors)
+
+        # Validate dependencies' sources
         check_result["errors"] += self._validate_dependencies_source(poetry_config)
 
         # Verify that lock file is consistent
@@ -157,14 +180,21 @@ class CheckCommand(Command):
             check_result["errors"] += ["poetry.lock was not found."]
         if self.poetry.locker.is_locked() and not self.poetry.locker.is_fresh():
             check_result["errors"] += [
-                "pyproject.toml changed significantly since poetry.lock was last generated. "
-                "Run `poetry lock [--no-update]` to fix the lock file."
+                (
+                    "pyproject.toml changed significantly since poetry.lock was last generated. "
+                    "Run `poetry lock` to fix the lock file."
+                )
             ]
+
+        return_code = 0
+
+        if check_result["errors"] or (
+            check_result["warnings"] and self.option("strict")
+        ):
+            return_code = 1
 
         if not check_result["errors"] and not check_result["warnings"]:
             self.info("All set!")
-
-            return 0
 
         for error in check_result["errors"]:
             self.line_error(f"<error>Error: {error}</error>")
@@ -172,4 +202,4 @@ class CheckCommand(Command):
         for error in check_result["warnings"]:
             self.line_error(f"<warning>Warning: {error}</warning>")
 
-        return 1
+        return return_code

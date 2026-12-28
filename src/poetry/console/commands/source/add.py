@@ -6,7 +6,7 @@ from typing import ClassVar
 from cleo.helpers import argument
 from cleo.helpers import option
 from cleo.io.null_io import NullIO
-from tomlkit.items import AoT
+from tomlrt import AoT
 
 from poetry.config.source import Source
 from poetry.console.commands.command import Command
@@ -41,7 +41,8 @@ class SourceAddCommand(Command):
             "p",
             "Set the priority of this source. One of:"
             f" {', '.join(p.name.lower() for p in Priority)}. Defaults to"
-            f" {Priority.PRIMARY.name.lower()}.",
+            f" {Priority.PRIMARY.name.lower()}, but will switch to "
+            f"{Priority.SUPPLEMENTAL.name.lower()} in a later release.",
             flag=False,
         ),
     ]
@@ -68,9 +69,21 @@ class SourceAddCommand(Command):
             return 1
 
         if priority_str is None:
+            self.io.write_error_line(
+                f"<warning>The default priority will change to <b>{Priority.SUPPLEMENTAL.name.lower()}</> "
+                f"in a future release.</>"
+            )
             priority = Priority.PRIMARY
         else:
-            priority = Priority[priority_str.upper()]
+            try:
+                priority = Priority[priority_str.upper()]
+            except KeyError:
+                self.line_error(
+                    f"<error>Invalid priority '{priority_str}'. Must be one of:"
+                    f" {', '.join(p.name.lower() for p in Priority)}.</error>"
+                )
+
+                return 1
 
         sources = AoT([])
         new_source = Source(name=name, url=url, priority=priority)
@@ -99,7 +112,8 @@ class SourceAddCommand(Command):
             )
             return 1
 
-        self.poetry.pyproject.poetry_config["source"] = sources
+        content = self.poetry.pyproject.data
+        content.install(("tool", "poetry", "source"), sources)
         self.poetry.pyproject.save()
 
         return 0

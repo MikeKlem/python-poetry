@@ -23,7 +23,7 @@ your best judgement, and feel free to propose changes to this document in a pull
 ### Reporting bugs
 
 This section guides you through submitting a bug report for Poetry.
-Following these guidelines helps maintainers and the community understand your report, reproduce the behavior, and find
+Following these guidelines helps maintainers and the community understands your report, reproduces the behavior, and finds
 related reports.
 
 #### Before submitting a bug report
@@ -66,7 +66,7 @@ and under which conditions it normally happens.
 
 Provide more context by answering these questions:
 
-* **Did the problem start happening recently** (e.g. after updating to a new version of Poetry) or was this always a
+* **Did the problem start happening recently** (e.g., after updating to a new version of Poetry) or was this always a
 problem?
 * If the problem started happening recently, **can you reproduce the problem in an older version of Poetry?** What's the
 most recent version in which the problem does not happen?
@@ -112,7 +112,7 @@ editing the existing content to be more accessible, or creating new content such
 
 {{% note %}}
 GitHub [Discussions](https://github.com/python-poetry/poetry/discussions) and the
-[kind/question label](https://github.com/python-poetry/poetry/labels/kind/question) are excellent sources for FAQ
+[kind/question label](https://github.com/python-poetry/poetry/labels/kind%2Fquestion) are excellent sources for FAQ
 candidates.
 {{% /note %}}
 
@@ -140,11 +140,11 @@ start a [Discussion][Discussions].
 Poetry is developed using Poetry. Refer to the [documentation] to install Poetry in your local environment.
 
 {{% note %}}
-Poetry's development toolchain requires Python 3.8 or newer.
+Poetry's development toolchain requires Python 3.11 or newer.
 {{% /note %}}
 
 You should first fork the Poetry repository and then clone it locally, so that you can make pull requests against the
-project. If you are new to Git and pull request based development, GitHub provides a
+project. If you are new to Git and pull request-based development, GitHub provides a
 [guide](https://docs.github.com/en/get-started/quickstart/contributing-to-projects) you will find helpful.
 
 Next, you should install Poetry's dependencies, and run the test suite to make sure everything is working as expected:
@@ -163,7 +163,7 @@ poetry run pytest --cov=src/poetry --cov-report term
 {{% /note %}}
 
 When you contribute to Poetry, automated tools will be run to make sure your code is suitable to be merged. Besides
-pytest, you will need to make sure your code typechecks properly using [mypy](http://mypy-lang.org/):
+pytest, you will need to make sure your code typechecks properly using [mypy](https://mypy-lang.org/):
 
 ```bash
 poetry run mypy
@@ -238,7 +238,7 @@ present), and the development branch.
 #### Multiple versions
 
 When trying to reproduce issues, you often want to use multiple versions of Poetry at the same time.
-[pipx](https://pypa.github.io/pipx/) makes this easy to do:
+[pipx](https://pipx.pypa.io/stable/) makes this easy to do:
 
 ```sh
 pipx install --suffix @1.2.1 'poetry==1.2.1'
@@ -265,8 +265,7 @@ pipx install --suffix @pr1234 git+https://github.com/python-poetry/poetry.git@re
   [Documentation]: {{< ref "/docs" >}}
   [FAQ]: {{< relref "faq" >}}
   [Issue Tracker]: https://github.com/python-poetry/poetry/issues
-  [area/docs label]: https://github.com/python-poetry/poetry/labels/area/docs
-  [kind/question label]: https://github.com/python-poetry/poetry/labels/kind/question
+  [area/docs label]: https://github.com/python-poetry/poetry/labels/area%2Fdocs
   [Issue Template]: https://github.com/python-poetry/poetry/issues/new/choose
   [Discussions]: https://github.com/python-poetry/poetry/discussions
   [Discord]: https://discord.com/invite/awxPgve

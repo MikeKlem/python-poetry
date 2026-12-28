@@ -17,15 +17,15 @@ def tester(command_tester_factory: CommandTesterFactory) -> CommandTester:
 
 
 def test_about(tester: CommandTester) -> None:
-    from poetry.utils._compat import metadata
+    from importlib import metadata
 
     tester.execute()
 
     expected = f"""\
 Poetry - Package Management for Python
 
-Version: {metadata.version('poetry')}
-Poetry-Core Version: {metadata.version('poetry-core')}
+Version: {metadata.version("poetry")}
+Poetry-Core Version: {metadata.version("poetry-core")}
 
 Poetry is a dependency manager tracking local dependencies of your projects and\
  libraries.

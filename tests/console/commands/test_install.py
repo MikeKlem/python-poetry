@@ -11,7 +11,7 @@ from poetry.core.packages.dependency_group import MAIN_GROUP
 
 from poetry.console.commands.installer_command import InstallerCommand
 from poetry.console.exceptions import GroupNotFoundError
-from tests.helpers import TestLocker
+from tests.helpers import DummyLocker
 
 
 if TYPE_CHECKING:
@@ -64,15 +64,20 @@ extras_b = [ "buzz" ]
 
 
 @pytest.fixture
+def command() -> str:
+    return "install"
+
+
+@pytest.fixture
 def poetry(project_factory: ProjectFactory) -> Poetry:
     return project_factory(name="export", pyproject_content=PYPROJECT_CONTENT)
 
 
 @pytest.fixture
 def tester(
-    command_tester_factory: CommandTesterFactory, poetry: Poetry
+    command_tester_factory: CommandTesterFactory, command: str, poetry: Poetry
 ) -> CommandTester:
-    return command_tester_factory("install")
+    return command_tester_factory(command)
 
 
 def _project_factory(
@@ -154,8 +159,9 @@ def test_group_options_are_passed_to_the_installer(
         assert editable_builder_mock.call_count == 0
 
 
+@pytest.mark.parametrize("sync", [True, False])
 def test_sync_option_is_passed_to_the_installer(
-    tester: CommandTester, mocker: MockerFixture
+    tester: CommandTester, mocker: MockerFixture, sync: bool
 ) -> None:
     """
     The --sync option is passed properly to the installer.
@@ -163,9 +169,16 @@ def test_sync_option_is_passed_to_the_installer(
     assert isinstance(tester.command, InstallerCommand)
     mocker.patch.object(tester.command.installer, "run", return_value=1)
 
-    tester.execute("--sync")
+    tester.execute("--sync" if sync else "")
 
-    assert tester.command.installer._requires_synchronization
+    assert tester.command.installer._requires_synchronization is sync
+
+    error = tester.io.fetch_error()
+    if sync:
+        assert "deprecated" in error
+        assert "poetry sync" in error
+    else:
+        assert error == ""
 
 
 @pytest.mark.parametrize("compile", [False, True])
@@ -246,8 +259,15 @@ def test_extras_are_parsed_and_populate_installer(
     assert tester.command.installer._extras == ["first", "second", "third"]
 
 
+@pytest.mark.parametrize(
+    ("options", "call_count"),
+    [
+        ("--no-plugins", 0),
+        ("", 1),
+    ],
+)
 def test_install_ensures_project_plugins(
-    tester: CommandTester, mocker: MockerFixture
+    tester: CommandTester, mocker: MockerFixture, options: str, call_count: int
 ) -> None:
     assert isinstance(tester.command, InstallerCommand)
     mocker.patch.object(tester.command.installer, "run", return_value=1)
@@ -255,9 +275,79 @@ def test_install_ensures_project_plugins(
         "poetry.plugins.plugin_manager.PluginManager.ensure_project_plugins"
     )
 
-    tester.execute("")
+    tester.execute(options)
 
-    ensure_project_plugins.assert_called_once()
+    assert ensure_project_plugins.call_count == call_count
+
+
+def test_install_only_plugins(tester: CommandTester, mocker: MockerFixture) -> None:
+    assert isinstance(tester.command, InstallerCommand)
+    run = mocker.patch.object(tester.command.installer, "run", return_value=0)
+    ensure_project_plugins = mocker.patch(
+        "poetry.plugins.plugin_manager.PluginManager.ensure_project_plugins"
+    )
+
+    tester.execute("--only-plugins")
+
+    assert tester.status_code == 0
+    assert ensure_project_plugins.call_count == 1
+    # Neither the dependencies nor the project itself are installed.
+    run.assert_not_called()
+    assert "Installing the current project" not in tester.io.fetch_output()
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [("--only-plugins", "No project plugins defined.\n\n"), ("", "")],
+)
+def test_install_message_without_project_plugins(
+    options: str, expected: str, tester: CommandTester, mocker: MockerFixture
+) -> None:
+    assert isinstance(tester.command, InstallerCommand)
+    mocker.patch.object(tester.command.installer, "run", return_value=0)
+
+    tester.execute(f"{options} --no-root".strip())
+
+    assert tester.status_code == 0
+    assert tester.io.fetch_output() == expected
+
+
+def test_only_plugins_conflicts_with_dry_run(
+    tester: CommandTester, mocker: MockerFixture
+) -> None:
+    assert isinstance(tester.command, InstallerCommand)
+    ensure_project_plugins = mocker.patch(
+        "poetry.plugins.plugin_manager.PluginManager.ensure_project_plugins"
+    )
+
+    tester.execute("--only-plugins --dry-run")
+
+    assert tester.status_code == 1
+    assert (
+        tester.io.fetch_error()
+        == "You cannot specify `--dry-run` when using `--only-plugins`.\n"
+    )
+    ensure_project_plugins.assert_not_called()
+
+
+def test_only_plugins_conflicts_with_no_plugins(
+    tester: CommandTester, mocker: MockerFixture
+) -> None:
+    assert isinstance(tester.command, InstallerCommand)
+    run = mocker.patch.object(tester.command.installer, "run", return_value=0)
+    ensure_project_plugins = mocker.patch(
+        "poetry.plugins.plugin_manager.PluginManager.ensure_project_plugins"
+    )
+
+    tester.execute("--only-plugins --no-plugins")
+
+    assert tester.status_code == 1
+    assert (
+        tester.io.fetch_error()
+        == "You cannot specify `--no-plugins` when using `--only-plugins`.\n"
+    )
+    ensure_project_plugins.assert_not_called()
+    run.assert_not_called()
 
 
 def test_extras_conflicts_all_extras(
@@ -443,6 +533,7 @@ def test_install_logs_output_decorated(
 @pytest.mark.parametrize("error", ["module", "readme", ""])
 def test_install_warning_corrupt_root(
     command_tester_factory: CommandTesterFactory,
+    command: str,
     project_factory: ProjectFactory,
     with_root: bool,
     error: str,
@@ -461,7 +552,7 @@ authors = []
     if error != "module":
         (poetry.pyproject_path.parent / f"{name}.py").touch()
 
-    tester = command_tester_factory("install", poetry=poetry)
+    tester = command_tester_factory(command, poetry=poetry)
     tester.execute("" if with_root else "--no-root")
 
     if error and with_root:
@@ -481,15 +572,16 @@ authors = []
 )
 def test_install_path_dependency_does_not_exist(
     command_tester_factory: CommandTesterFactory,
+    command: str,
     project_factory: ProjectFactory,
     fixture_dir: FixtureDirGetter,
     project: str,
     options: str,
 ) -> None:
     poetry = _project_factory(project, project_factory, fixture_dir)
-    assert isinstance(poetry.locker, TestLocker)
+    assert isinstance(poetry.locker, DummyLocker)
     poetry.locker.locked(True)
-    tester = command_tester_factory("install", poetry=poetry)
+    tester = command_tester_factory(command, poetry=poetry)
     if options:
         tester.execute(options)
     else:
@@ -500,15 +592,16 @@ def test_install_path_dependency_does_not_exist(
 @pytest.mark.parametrize("options", ["", "--extras notinstallable"])
 def test_install_extra_path_dependency_does_not_exist(
     command_tester_factory: CommandTesterFactory,
+    command: str,
     project_factory: ProjectFactory,
     fixture_dir: FixtureDirGetter,
     options: str,
 ) -> None:
     project = "missing_extra_directory_dependency"
     poetry = _project_factory(project, project_factory, fixture_dir)
-    assert isinstance(poetry.locker, TestLocker)
+    assert isinstance(poetry.locker, DummyLocker)
     poetry.locker.locked(True)
-    tester = command_tester_factory("install", poetry=poetry)
+    tester = command_tester_factory(command, poetry=poetry)
     if not options:
         tester.execute(options)
     else:
@@ -519,6 +612,7 @@ def test_install_extra_path_dependency_does_not_exist(
 @pytest.mark.parametrize("options", ["", "--no-directory"])
 def test_install_missing_directory_dependency_with_no_directory(
     command_tester_factory: CommandTesterFactory,
+    command: str,
     project_factory: ProjectFactory,
     fixture_dir: FixtureDirGetter,
     options: str,
@@ -526,9 +620,9 @@ def test_install_missing_directory_dependency_with_no_directory(
     poetry = _project_factory(
         "missing_directory_dependency", project_factory, fixture_dir
     )
-    assert isinstance(poetry.locker, TestLocker)
+    assert isinstance(poetry.locker, DummyLocker)
     poetry.locker.locked(True)
-    tester = command_tester_factory("install", poetry=poetry)
+    tester = command_tester_factory(command, poetry=poetry)
     if options:
         tester.execute(options)
     else:
@@ -538,6 +632,7 @@ def test_install_missing_directory_dependency_with_no_directory(
 
 def test_non_package_mode_does_not_try_to_install_root(
     command_tester_factory: CommandTesterFactory,
+    command: str,
     project_factory: ProjectFactory,
 ) -> None:
     content = """\
@@ -546,7 +641,7 @@ package-mode = false
 """
     poetry = project_factory(name="non-package-mode", pyproject_content=content)
 
-    tester = command_tester_factory("install", poetry=poetry)
+    tester = command_tester_factory(command, poetry=poetry)
     tester.execute()
 
     assert tester.status_code == 0

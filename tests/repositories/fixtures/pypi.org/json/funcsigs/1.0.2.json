@@ -33,6 +33,8 @@
     "home_page": "http://funcsigs.readthedocs.org",
     "keywords": null,
     "license": "ASL",
+    "license_expression": null,
+    "license_files": null,
     "maintainer": null,
     "maintainer_email": null,
     "name": "funcsigs",
@@ -53,9 +55,29 @@
     "yanked_reason": null
   },
   "last_serial": 0,
+  "ownership": {
+    "organization": null,
+    "roles": [
+      {
+        "role": "Owner",
+        "user": "Aaron.Iles"
+      },
+      {
+        "role": "Owner",
+        "user": "Joshua.Harlow"
+      },
+      {
+        "role": "Owner",
+        "user": "lifeless"
+      }
+    ]
+  },
   "urls": [
     {
       "comment_text": "",
+      "core-metadata": {
+        "sha256": "7c806b375f1eb481cf48265ed1aabc4944a5981c1fbed974d827bfb6129516d9"
+      },
       "digests": {
         "blake2b_256": "69cbf5be453359271714c01b9bd06126eaf2e368f1fddfff30818754b5ac2328",
         "md5": "701d58358171f34b6d1197de2923a35a",
@@ -77,6 +99,7 @@
     },
     {
       "comment_text": "",
+      "core-metadata": false,
       "digests": {
         "blake2b_256": "944adb842e7a0545de1cdb0439bb80e6e42dfe82aaeaadd4072f2263a4fbed23",
         "md5": "7e583285b1fb8a76305d6d68f4ccc14e",

@@ -4,6 +4,7 @@ import logging
 
 from typing import TYPE_CHECKING
 
+from poetry.exceptions import PoetryError
 from poetry.publishing.uploader import Uploader
 from poetry.utils.authenticator import Authenticator
 
@@ -16,6 +17,12 @@ if TYPE_CHECKING:
     from poetry.poetry import Poetry
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize_legacy_repository_url(url: str) -> str:
+    if url.endswith("/legacy"):
+        url += "/"
+    return url
 
 
 class Publisher:
@@ -49,9 +56,17 @@ class Publisher:
             repository_name = "pypi"
         else:
             # Retrieving config information
-            url = self._poetry.config.get(f"repositories.{repository_name}.url")
-            if url is None:
-                raise RuntimeError(f"Repository {repository_name} is not defined")
+            url = self._poetry.config.get(["repositories", repository_name, "url"])
+            if not url:
+                if repository_name in self._poetry.config.get("repositories", {}):
+                    reason = "is missing a url"
+                else:
+                    reason = "is not defined"
+                raise PoetryError(
+                    f"The repository {repository_name!r} {reason}. Please set it with "
+                    f"`poetry config repositories.{repository_name} <url>`."
+                )
+            url = _normalize_legacy_repository_url(url)
 
         if not (username and password):
             # Check if we have a token first
@@ -79,7 +94,7 @@ class Publisher:
             repository_name = "PyPI"
         self._io.write_line(
             f"Publishing <c1>{self._package.pretty_name}</c1>"
-            f" (<c2>{self._package.pretty_version}</c2>) to"
+            f" (<c2>{self._uploader.version}</c2>) to"
             f" <info>{repository_name}</info>"
         )
 

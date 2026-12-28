@@ -31,16 +31,18 @@ jobs:
     runs-on: ${{ inputs.runner }}
     if: inputs.run-mypy
     steps:
-      - uses: actions/checkout@0ad4b8fadaa221de15dcec353f45205ec38ea70b # v4.1.4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: ./.github/actions/bootstrap-poetry
+      - uses: $/.github/actions/bootstrap-poetry
         id: bootstrap-poetry
         with:
           python-version: ${{ inputs.python-version }}
 
-      - uses: ./.github/actions/poetry-install
+      - uses: $/.github/actions/poetry-install
 
-      - uses: actions/cache@0c45773b623bea8c8e75f6c82b208c3cf94ea4f9 # v4.0.2
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .mypy_cache
           key: mypy-${{ runner.os }}-py${{ steps.bootstrap-poetry.outputs.python-version }}-${{ hashFiles('pyproject.toml', 'poetry.lock') }}
@@ -54,14 +56,17 @@ jobs:
     name: pytest
     runs-on: ${{ inputs.runner }}
     if: inputs.run-pytest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@0ad4b8fadaa221de15dcec353f45205ec38ea70b # v4.1.4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: ./.github/actions/bootstrap-poetry
+      - uses: $/.github/actions/bootstrap-poetry
         with:
           python-version: ${{ inputs.python-version }}
 
-      - uses: ./.github/actions/poetry-install
+      - uses: $/.github/actions/poetry-install
         with:
           args: --with github-actions
 
@@ -76,12 +81,14 @@ jobs:
     name: pytest (poetry-plugin-export)
     runs-on: ${{ inputs.runner }}
     if: inputs.run-pytest-export
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@0ad4b8fadaa221de15dcec353f45205ec38ea70b # v4.1.4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           path: poetry
 
-      - uses: ./poetry/.github/actions/bootstrap-poetry
+      - uses: $/.github/actions/bootstrap-poetry
         with:
           python-version: ${{ inputs.python-version }}
 
@@ -93,25 +100,24 @@ jobs:
         id: poetry-plugin-export-version
 
       - name: Check out poetry-plugin-export
-        uses: actions/checkout@0ad4b8fadaa221de15dcec353f45205ec38ea70b # v4.1.4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           path: poetry-plugin-export
           repository: python-poetry/poetry-plugin-export
-          ref: refs/tags/${{ steps.poetry-plugin-export-version.outputs.version }}
+          # use main for now because of poetry-core#826
+          # ref: refs/tags/${{ steps.poetry-plugin-export-version.outputs.version }}
 
       - name: Use local poetry
         working-directory: poetry-plugin-export
         # Replace the python version to avoid conflicts
         # if the plugin still supports a wider range than Poetry itself.
         run: |
-          perl -pi -e 's/^python =.*$/python = "~${{ inputs.python-version }}"/' pyproject.toml
+          perl -pi -e 's/^requires-python =.*$/requires-python = "~='"${PYTHON_VERSION}"'"/' pyproject.toml
+          poetry remove --lock poetry-core  # use whatever poetry uses
           poetry add --lock --group dev ../poetry
-
-      # This step can be removed after having released a poetry-plugin-export version
-      # that has cffi>=1.17.0 in its lock file.
-      - name: Force more recent cffi (workaround for Python 3.13)
-        working-directory: poetry-plugin-export
-        run: poetry update --lock cffi
+        env:
+          PYTHON_VERSION: ${{ inputs.python-version }}
 
       - name: Install
         working-directory: poetry-plugin-export

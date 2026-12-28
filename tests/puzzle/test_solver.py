@@ -2,25 +2,26 @@ from __future__ import annotations
 
 import re
 import shutil
+import sys
 
 from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import Literal
 
 import pytest
 
 from cleo.io.buffered_io import BufferedIO
-from cleo.io.null_io import NullIO
 from packaging.utils import canonicalize_name
 from poetry.core.packages.dependency import Dependency
 from poetry.core.packages.dependency_group import MAIN_GROUP
 from poetry.core.packages.dependency_group import DependencyGroup
 from poetry.core.packages.package import Package
-from poetry.core.packages.project_package import ProjectPackage
 from poetry.core.packages.vcs_dependency import VCSDependency
 from poetry.core.version.markers import parse_marker
 
 from poetry.factory import Factory
+from poetry.inspection.info import PackageInfo
 from poetry.installation.operations import Update
 from poetry.packages import DependencyPackage
 from poetry.puzzle import Solver
@@ -32,12 +33,18 @@ from poetry.repositories.repository_pool import RepositoryPool
 from poetry.utils.env import MockEnv
 from tests.helpers import MOCK_DEFAULT_GIT_REVISION
 from tests.helpers import get_dependency
+from tests.helpers import get_marker_structure
 from tests.helpers import get_package
 
 
 if TYPE_CHECKING:
-    import httpretty
+    from collections.abc import Iterable
 
+    import responses
+
+    from cleo.io.null_io import NullIO
+    from poetry.core.packages.project_package import ProjectPackage
+    from poetry.core.version.markers import BaseMarker
     from pytest_mock import MockerFixture
 
     from poetry.installation.operations.operation import Operation
@@ -46,6 +53,7 @@ if TYPE_CHECKING:
     from poetry.repositories.legacy_repository import LegacyRepository
     from poetry.repositories.pypi_repository import PyPiRepository
     from tests.types import FixtureDirGetter
+    from tests.types import PackageFactory
 
 DEFAULT_SOURCE_REF = (
     VCSDependency("poetry", "git", "git@github.com:python-poetry/poetry.git").branch
@@ -53,34 +61,19 @@ DEFAULT_SOURCE_REF = (
 )
 
 
+@pytest.fixture
+def legacy_repository(legacy_repository_html: LegacyRepository) -> LegacyRepository:
+    """
+    Override fixture to only test with the html version of the legacy repository
+    because the json version has the same packages as the PyPI repository and thus
+    cause different results in the tests that rely on differences.
+    """
+    return legacy_repository_html
+
+
 def set_package_python_versions(provider: Provider, python_versions: str) -> None:
     provider._package.python_versions = python_versions
-    provider._python_constraint = provider._package.python_constraint
-
-
-@pytest.fixture()
-def io() -> NullIO:
-    return NullIO()
-
-
-@pytest.fixture()
-def package() -> ProjectPackage:
-    return ProjectPackage("root", "1.0")
-
-
-@pytest.fixture()
-def repo() -> Repository:
-    return Repository("repo")
-
-
-@pytest.fixture()
-def pool(repo: Repository) -> RepositoryPool:
-    return RepositoryPool([repo])
-
-
-@pytest.fixture()
-def solver(package: ProjectPackage, pool: RepositoryPool, io: NullIO) -> Solver:
-    return Solver(package, pool, [], [], io)
+    provider._package_python_constraint = provider._package.python_constraint
 
 
 def check_solver_result(
@@ -130,6 +123,273 @@ def test_solver_install_single(
     check_solver_result(transaction, [{"job": "install", "package": package_a}])
 
 
+def test_solver_local_version_variant_does_not_leak_dependencies(
+    package: ProjectPackage,
+    repo: Repository,
+    pool: RepositoryPool,
+    io: NullIO,
+    mocker: MockerFixture,
+) -> None:
+    """
+    Regression test for the "orphan decision" bug, modelled on the reported
+    `torch` / `torch+cpu` failure (`KeyError: Package('triton', '3.7.1')`).
+
+    The explicit source serves two builds of the same base version: "2.12.1+cpu",
+    which needs no "triton", and a plain "2.12.1" (the macOS wheel), whose
+    metadata does. The "setuptools" conflict makes the solver record the
+    incompatibilities of both builds before it settles on "2.12.1+cpu" -- which
+    *satisfies* the term "torch (==2.12.1)", because a local version segment is
+    ignored by "==". The discarded build's incompatibilities therefore keep
+    deriving "triton", leaving it behind as a decision that no package in the
+    solution requires.
+
+    The solver now drops such orphan decisions instead of raising a KeyError.
+    Note that this only treats the symptom: "triton" is still resolved and
+    completed for nothing, and the leak still causes false resolution failures
+    (see the xfail-ed tests below).
+    """
+
+    def torchcpu_build(version: str) -> Package:
+        return Package(
+            "torch", version, source_type="legacy", source_reference="torchcpu"
+        )
+
+    package.add_dependency(
+        Factory.create_dependency(
+            "torch", {"version": "==2.12.1", "source": "torchcpu"}
+        )
+    )
+    # Both torch builds cap setuptools at <82 while the project itself accepts
+    # any version and the lock prefers 83.0.0. Resolving that conflict is what
+    # makes the solver record the incompatibilities of both builds before it
+    # decides on one of them.
+    package.add_dependency(Factory.create_dependency("setuptools", "*"))
+
+    torchcpu = Repository("torchcpu")
+    pool.add_repository(torchcpu, priority=Priority.EXPLICIT)
+
+    torch_cpu = torchcpu_build("2.12.1+cpu")
+    torch_cpu.add_dependency(Factory.create_dependency("setuptools", "<82"))
+    torchcpu.add_package(torch_cpu)
+
+    # The same index also serves a plain 2.12.1 wheel, which does need triton.
+    torch_plain = torchcpu_build("2.12.1")
+    torch_plain.add_dependency(Factory.create_dependency("setuptools", "<82"))
+    torch_plain.add_dependency(Factory.create_dependency("triton", "==3.7.1"))
+    torchcpu.add_package(torch_plain)
+
+    repo.add_package(get_package("triton", "3.7.1"))
+    setuptools_81 = get_package("setuptools", "81.0.0")
+    repo.add_package(setuptools_81)
+    setuptools_83 = get_package("setuptools", "83.0.0")
+    repo.add_package(setuptools_83)
+
+    solver = Solver(package, pool, [], [setuptools_83], io)
+
+    complete_package_spy = mocker.spy(solver._provider, "complete_package")
+    transaction = solver.solve()
+
+    # Notably no triton: it is only required by the discarded plain build.
+    check_solver_result(
+        transaction,
+        [
+            {"job": "install", "package": setuptools_81},
+            {"job": "install", "package": torch_cpu},
+        ],
+    )
+
+    # The assertion below isn't the point of this test, but pins down the
+    # resolution order the reproduction depends on. Which build is completed
+    # first matters: the bug only occurs because the plain 2.12.1 build is
+    # completed -- recording its triton incompatibility -- while a *different*
+    # build satisfying the same "torch (==2.12.1)" term is what gets decided.
+    # If the solver ever settled on 2.12.1 instead, triton would be a genuine
+    # dependency and this test would silently stop covering the bug.
+    assert [
+        (call.args[0].package.name, str(call.args[0].package.version))
+        for call in complete_package_spy.mock_calls
+    ] == [
+        ("root", "1.0"),
+        # locked, so preferred and decided first
+        ("setuptools", "83.0.0"),
+        # the highest torch candidate, rejected over `setuptools (<82)`
+        ("torch", "2.12.1+cpu"),
+        # the next candidate; its `triton` incompatibility is recorded here
+        ("torch", "2.12.1"),
+        # backtracking settles the setuptools conflict...
+        ("setuptools", "81.0.0"),
+        # ...and 2.12.1+cpu is decided after all, inheriting the
+        # incompatibility recorded for 2.12.1 above, which derives...
+        ("torch", "2.12.1+cpu"),
+        # ...this orphan, which nothing in the solution actually requires.
+        ("triton", "3.7.1"),
+    ]
+
+
+@pytest.mark.xfail(
+    reason=(
+        "The dependencies of a plain release leak onto its local variants,"
+        " because `==2.12.1` also matches `2.12.1+cpu`. Only the resulting"
+        " orphan decisions are handled, not the leak itself."
+    ),
+    strict=True,
+)
+def test_solver_local_version_variant_is_not_wrongly_excluded(
+    package: ProjectPackage,
+    repo: Repository,
+    pool: RepositoryPool,
+    io: NullIO,
+) -> None:
+    """
+    The second symptom of the same leak: a *false* resolution failure.
+
+    This is the setup of
+    ``test_solver_local_version_variant_does_not_leak_dependencies`` with one
+    change: the "triton" that the plain 2.12.1 build requires exists in no
+    repository. The "2.12.1+cpu" build needs no triton and satisfies
+    "torch (==2.12.1)", so the solver should settle on it and succeed.
+
+    It does select it, but then the incompatibility recorded for the plain
+    build leaks onto it exactly as in the test above -- only here the leaked
+    requirement is unsatisfiable, so instead of an orphan decision it takes the
+    whole resolution down::
+
+        selecting torch (2.12.1+cpu)
+        derived: triton (==3.7.1)
+        fact: no versions of triton match 3.7.1
+        conflict: torch (2.12.1) depends on triton (==3.7.1)
+        ! thus: torch is forbidden
+
+    Unlike an orphan decision, this cannot be repaired when aggregating the
+    solved packages, because resolution has already failed by then. A fix has
+    to stop the incompatibilities recorded for one build from applying to a
+    sibling build of the same base version.
+    """
+
+    def torchcpu_build(version: str) -> Package:
+        return Package(
+            "torch", version, source_type="legacy", source_reference="torchcpu"
+        )
+
+    package.add_dependency(
+        Factory.create_dependency(
+            "torch", {"version": "==2.12.1", "source": "torchcpu"}
+        )
+    )
+    package.add_dependency(Factory.create_dependency("setuptools", "*"))
+
+    torchcpu = Repository("torchcpu")
+    pool.add_repository(torchcpu, priority=Priority.EXPLICIT)
+
+    torch_cpu = torchcpu_build("2.12.1+cpu")
+    torch_cpu.add_dependency(Factory.create_dependency("setuptools", "<82"))
+    torchcpu.add_package(torch_cpu)
+
+    torch_plain = torchcpu_build("2.12.1")
+    torch_plain.add_dependency(Factory.create_dependency("setuptools", "<82"))
+    torch_plain.add_dependency(Factory.create_dependency("triton", "==3.7.1"))
+    torchcpu.add_package(torch_plain)
+
+    # Note: no triton in any repository, so the plain build is not installable.
+    setuptools_81 = get_package("setuptools", "81.0.0")
+    repo.add_package(setuptools_81)
+    setuptools_83 = get_package("setuptools", "83.0.0")
+    repo.add_package(setuptools_83)
+
+    solver = Solver(package, pool, [], [setuptools_83], io)
+
+    transaction = solver.solve()
+
+    check_solver_result(
+        transaction,
+        [
+            {"job": "install", "package": setuptools_81},
+            {"job": "install", "package": torch_cpu},
+        ],
+    )
+
+
+@pytest.mark.xfail(
+    reason=(
+        "The dependencies of a plain release leak onto its local variants,"
+        " because `==2.12.1` also matches `2.12.1+cpu`. Only the resulting"
+        " orphan decisions are handled, not the leak itself."
+    ),
+    strict=True,
+)
+def test_solver_local_version_variant_is_not_wrongly_excluded_via_stale_lock(
+    package: ProjectPackage,
+    repo: Repository,
+    pool: RepositoryPool,
+    io: NullIO,
+) -> None:
+    """
+    A false resolution failure from the same leak, reached by a different
+    route: here it is a *cap* rather than a missing package that leaks.
+
+    The plain 2.12.1 build caps ``setuptools (<82)`` while the root asks for
+    ``>=83``; the 2.12.1+cpu build caps nothing and satisfies ``==2.12.1``, so
+    the answer is setuptools 83.0.0 with torch 2.12.1+cpu. Because the plain
+    build's requirement is attributed to the whole ``==2.12.1`` term, the
+    2.12.1+cpu build is excluded along with it and resolution fails::
+
+        conflict: torch (2.12.1) depends on setuptools (<82)
+        ! which is caused by "root depends on torch (==2.12.1)"
+        ! thus: setuptools is required
+
+    This needs the stale lock below to reproduce: the plain build's
+    incompatibility has to be recorded while 2.12.1+cpu is still a live
+    candidate, and the locked plain build is preferred and completed first.
+    Without the lock the solver reaches 2.12.1+cpu first and never records the
+    conflicting term.
+    """
+
+    def torchcpu_build(version: str) -> Package:
+        return Package(
+            "torch", version, source_type="legacy", source_reference="torchcpu"
+        )
+
+    package.add_dependency(
+        Factory.create_dependency(
+            "torch", {"version": "==2.12.1", "source": "torchcpu"}
+        )
+    )
+    package.add_dependency(Factory.create_dependency("setuptools", ">=83"))
+
+    torchcpu = Repository("torchcpu")
+    pool.add_repository(torchcpu, priority=Priority.EXPLICIT)
+
+    # The +cpu build caps nothing and needs no triton.
+    torch_cpu = torchcpu_build("2.12.1+cpu")
+    torchcpu.add_package(torch_cpu)
+
+    torch_plain = torchcpu_build("2.12.1")
+    torch_plain.add_dependency(Factory.create_dependency("setuptools", "<82"))
+    torch_plain.add_dependency(Factory.create_dependency("triton", "==3.7.1"))
+    torchcpu.add_package(torch_plain)
+
+    repo.add_package(get_package("triton", "3.7.1"))
+    repo.add_package(get_package("setuptools", "81.0.0"))
+    setuptools_83 = get_package("setuptools", "83.0.0")
+    repo.add_package(setuptools_83)
+
+    # A stale lock pinning the *plain* build, so it is preferred and completed
+    # before 2.12.1+cpu is ever considered.
+    locked = [torchcpu_build("2.12.1"), setuptools_83]
+
+    solver = Solver(package, pool, [], locked, io)
+
+    transaction = solver.solve()
+
+    check_solver_result(
+        transaction,
+        [
+            {"job": "install", "package": setuptools_83},
+            {"job": "install", "package": torch_cpu},
+        ],
+    )
+
+
 def test_solver_remove_if_no_longer_locked(
     package: ProjectPackage, pool: RepositoryPool, io: NullIO
 ) -> None:
@@ -165,7 +425,7 @@ def test_install_non_existing_package_fail(
         solver.solve()
 
 
-def test_install_unpublished_package_does_not_fail(
+def test_install_unpublished_package_fails(
     package: ProjectPackage, repo: Repository, pool: RepositoryPool, io: NullIO
 ) -> None:
     package.add_dependency(Factory.create_dependency("B", "1"))
@@ -176,20 +436,10 @@ def test_install_unpublished_package_does_not_fail(
 
     repo.add_package(package_a)
 
+    # Even though B is installed, it is unpublished and cannot be used during solving.
     solver = Solver(package, pool, [package_b], [], io)
-    transaction = solver.solve()
-
-    check_solver_result(
-        transaction,
-        [
-            {"job": "install", "package": package_a},
-            {
-                "job": "install",
-                "package": package_b,
-                "skipped": True,  # already installed
-            },
-        ],
-    )
+    with pytest.raises(SolverProblemError):
+        solver.solve()
 
 
 def test_solver_with_deps(
@@ -547,6 +797,160 @@ def test_solver_returns_extras_if_requested(
     assert ops[0].package.marker.is_any()
 
 
+@pytest.mark.parametrize("num_groups", [0, 1, 2])
+def test_solver_returns_extras_if_requested_in_multiple_groups(
+    solver: Solver, repo: Repository, package: ProjectPackage, num_groups: int
+) -> None:
+    package.add_dependency(Factory.create_dependency("A", "*"))
+    package.add_dependency(Factory.create_dependency("B", "*"))
+    if num_groups:
+        package.add_dependency(
+            Factory.create_dependency(
+                "B",
+                {"version": "*", "extras": ["foo"]},
+                groups=[f"group{i}" for i in range(num_groups)],
+            )
+        )
+
+    package_a = get_package("A", "1.0")
+    package_b = get_package("B", "1.0")
+    package_c = get_package("C", "1.0")
+
+    dep = get_dependency("C", "^1.0", optional=True)
+    dep.marker = parse_marker("extra == 'foo'")
+    package_b.extras = {canonicalize_name("foo"): [dep]}
+    package_b.add_dependency(dep)
+
+    repo.add_package(package_a)
+    repo.add_package(package_b)
+    repo.add_package(package_c)
+
+    transaction = solver.solve()
+
+    expected = [
+        {"job": "install", "package": package_a},
+        {"job": "install", "package": package_b},
+    ]
+    if num_groups:
+        expected = [{"job": "install", "package": package_c}, *expected]
+
+    ops = check_solver_result(transaction, expected)
+
+    assert ops[-1].package.marker.is_any()
+    assert ops[0].package.marker.is_any()
+
+
+@pytest.mark.parametrize(
+    ("enabled_extras", "expected_packages"),
+    [
+        ([], ["a"]),
+        (["all"], ["download-package", "install-package", "a"]),
+        (["nested"], ["download-package", "install-package", "a"]),
+        (["cyclic"], ["download-package", "install-package", "a"]),
+        (["install", "download"], ["download-package", "install-package", "a"]),
+        (["install"], ["install-package", "a"]),
+        (["download"], ["download-package", "a"]),
+        # test to ensure target extra dependencies with markers are respected
+        (["py"], ["py310-package", "a"]),
+    ],
+)
+@pytest.mark.parametrize("merge_extras", [True, False])
+@pytest.mark.parametrize("top_level_dependency", [True, False])
+def test_solver_resolves_self_referential_extras(
+    enabled_extras: list[str],
+    expected_packages: list[Literal["a", "b", "download-package", "install-package"]],
+    top_level_dependency: bool,
+    solver: Solver,
+    repo: Repository,
+    package: ProjectPackage,
+    create_package: PackageFactory,
+    merge_extras: bool,
+) -> None:
+    dependency = (
+        create_package(
+            "A",
+            str(package.version),
+            extras={
+                "download": ["download-package"],
+                "download2": ["download-package"],  # same package as download
+                "install": ["install-package"],
+                "py38": ["py38-package ; python_version == '3.8'"],
+                "py310": ["py310-package ; python_version > '3.8'"],
+                "all": ["a[download,download2,install]"],
+                "py": ["a[py38,py310]"],
+                "nested": ["a[all]"],
+                "cyclic": ["a[cyclic2]", "download-package"],
+                "cyclic2": ["a[cyclic]", "install-package"],
+            },
+            merge_extras=merge_extras,
+        )
+        .to_dependency()
+        .with_features(enabled_extras)
+    )
+
+    if not top_level_dependency:
+        dependency = create_package(
+            "B", "1.0", dependencies=[dependency]
+        ).to_dependency()
+        # we do not use append() here to avoid flaky tests
+        expected_packages = [*expected_packages, "b"]
+
+    package.add_dependency(dependency)
+
+    # Solving the dependency graph
+    with solver.use_environment(MockEnv((3, 10, 0))):
+        transaction = solver.solve()
+
+    # Verifying the results
+    check_solver_result(
+        transaction,
+        [
+            {"job": "install", "package": repo.package(name, package.version)}
+            for name in expected_packages
+        ],
+    )
+
+
+def test_solver_resolves_self_referential_extras_markers(
+    solver: Solver,
+    repo: Repository,
+    package: ProjectPackage,
+    create_package: PackageFactory,
+) -> None:
+    package.python_versions = ".".join([str(i) for i in sys.version_info[:3]])
+    package.add_dependency(
+        Factory.create_dependency("A", {"version": "*", "extras": ["all"]})
+    )
+
+    create_package(
+        "A",
+        str(package.version),
+        extras={
+            "download": ["download-package"],
+            "install": ["install-package"],
+            "all": ["a[download,install] ; python_version < '3.9'"],
+        },
+    )
+
+    # Solving the dependency graph
+    with solver.use_environment(MockEnv((3, 10, 0))):
+        transaction = solver.solve()
+
+    # Verifying the results
+    check_solver_result(
+        transaction,
+        [
+            {"job": "install", "package": repo.package(name, package.version)}
+            # FIXME: At the time of writing this test case, the markers from self-ref extras are not
+            #  correctly propagated into the dependency specs. For example, given this case,
+            #  the package "install-package" should have a final marker of
+            #  "extra == 'install' or extra == 'all' and python_version < '3.9'".
+            #  Once fixed, this should only install package "a".
+            for name in ["download-package", "install-package", "a"]
+        ],
+    )
+
+
 @pytest.mark.parametrize("enabled_extra", ["one", "two", None])
 def test_solver_returns_extras_only_requested(
     solver: Solver,
@@ -845,7 +1249,7 @@ def test_solver_merge_extras_into_base_package_multiple_repos_fixes_5727(
     package_b = Package("B", "1.0", source_type="legacy")
     package_b.add_dependency(package_a.with_features(["foo"]).to_dependency())
 
-    package_a = Package("A", "1.0", source_type="legacy")
+    package_a = Package("A", "1.0", source_type="legacy", source_reference="legacy")
     package_a.extras = {canonicalize_name("foo"): []}
 
     repo = Repository("legacy")
@@ -1931,6 +2335,289 @@ def test_solver_duplicate_dependencies_sub_dependencies(
     )
 
 
+def test_solver_duplicate_dependencies_conditional_sibling_with_transitive_conflict(
+    solver: Solver, repo: Repository, package: ProjectPackage
+) -> None:
+    """
+    Regression test for https://github.com/python-poetry/poetry/issues/5506.
+
+    The root depends on A and on B with two mutually exclusive markers
+    selecting different versions of B. A itself transitively forces a
+    specific version of B. On the override branch where A's marker does
+    not apply, A must be ignored - otherwise A's transitive constraint
+    on B spuriously conflicts with the overridden version of B.
+    """
+    package.add_dependency(
+        Factory.create_dependency(
+            "A", {"version": "1.0", "markers": "sys_platform != 'darwin'"}
+        )
+    )
+    package.add_dependency(
+        Factory.create_dependency(
+            "B", {"version": "1.0", "markers": "sys_platform != 'darwin'"}
+        )
+    )
+    package.add_dependency(
+        Factory.create_dependency(
+            "B", {"version": "2.0", "markers": "sys_platform == 'darwin'"}
+        )
+    )
+
+    package_a = get_package("A", "1.0")
+    package_a.add_dependency(Factory.create_dependency("B", "1.0"))
+
+    package_b10 = get_package("B", "1.0")
+    package_b20 = get_package("B", "2.0")
+
+    repo.add_package(package_a)
+    repo.add_package(package_b10)
+    repo.add_package(package_b20)
+
+    transaction = solver.solve()
+
+    check_solver_result(
+        transaction,
+        [
+            {"job": "install", "package": package_b10},
+            {"job": "install", "package": package_a},
+            {"job": "install", "package": package_b20},
+        ],
+    )
+
+
+def test_solver_conditional_sibling_with_transitive_conflict_single_constraint(
+    solver: Solver, repo: Repository, package: ProjectPackage
+) -> None:
+    """
+    Regression test for https://github.com/python-poetry/poetry/issues/5506.
+
+    Unlike the multi-constraint variant above, B is required by the root with
+    only a single constraint guarded by a marker. The conflicting requirement
+    for B is contributed transitively by A, whose marker is disjoint with B's.
+    Since B is not a duplicate in the root's own requirements, no override is
+    triggered for it directly: the root must instead be split on A's marker so
+    that A (and its transitive dependency on B 1.0) is dropped in the marker
+    world where the root pins B 2.0.
+    """
+    package.add_dependency(
+        Factory.create_dependency(
+            "A", {"version": "1.0", "markers": "sys_platform != 'darwin'"}
+        )
+    )
+    package.add_dependency(
+        Factory.create_dependency(
+            "B", {"version": "2.0", "markers": "sys_platform == 'darwin'"}
+        )
+    )
+
+    package_a = get_package("A", "1.0")
+    package_a.add_dependency(Factory.create_dependency("B", "1.0"))
+
+    package_b10 = get_package("B", "1.0")
+    package_b20 = get_package("B", "2.0")
+
+    repo.add_package(package_a)
+    repo.add_package(package_b10)
+    repo.add_package(package_b20)
+
+    transaction = solver.solve()
+
+    check_solver_result(
+        transaction,
+        [
+            {"job": "install", "package": package_b10},
+            {"job": "install", "package": package_a},
+            {"job": "install", "package": package_b20},
+        ],
+    )
+
+    solved_packages = transaction.get_solved_packages()
+    assert solved_packages[package_a].markers[MAIN_GROUP] == parse_marker(
+        "sys_platform != 'darwin'"
+    )
+    assert solved_packages[package_b10].markers[MAIN_GROUP] == parse_marker(
+        "sys_platform != 'darwin'"
+    )
+    assert solved_packages[package_b20].markers[MAIN_GROUP] == parse_marker(
+        "sys_platform == 'darwin'"
+    )
+
+
+def test_solver_conditional_transitive_conflict_without_root_requirement(
+    solver: Solver, repo: Repository, package: ProjectPackage
+) -> None:
+    """
+    Regression test for https://github.com/python-poetry/poetry/issues/5506.
+
+    Neither clashing requirement on B comes from the root. The root depends on C
+    and D under mutually exclusive markers, and C and D each require a different,
+    incompatible version of B. The two requirements on B come from different
+    packages, so the provider never pairs them up; but as they never apply
+    together, resolution should still succeed by handling each marker case
+    separately rather than reporting a conflict.
+    """
+    package.add_dependency(
+        Factory.create_dependency(
+            "C", {"version": "1.0", "markers": "sys_platform != 'darwin'"}
+        )
+    )
+    package.add_dependency(
+        Factory.create_dependency(
+            "D", {"version": "1.0", "markers": "sys_platform == 'darwin'"}
+        )
+    )
+
+    package_c = get_package("C", "1.0")
+    package_c.add_dependency(Factory.create_dependency("B", "1.0"))
+    package_d = get_package("D", "1.0")
+    package_d.add_dependency(Factory.create_dependency("B", "2.0"))
+
+    package_b10 = get_package("B", "1.0")
+    package_b20 = get_package("B", "2.0")
+
+    repo.add_package(package_c)
+    repo.add_package(package_d)
+    repo.add_package(package_b10)
+    repo.add_package(package_b20)
+
+    transaction = solver.solve()
+
+    check_solver_result(
+        transaction,
+        [
+            {"job": "install", "package": package_b10},
+            {"job": "install", "package": package_b20},
+            {"job": "install", "package": package_c},
+            {"job": "install", "package": package_d},
+        ],
+    )
+
+    solved_packages = transaction.get_solved_packages()
+    assert solved_packages[package_c].markers[MAIN_GROUP] == parse_marker(
+        "sys_platform != 'darwin'"
+    )
+    assert solved_packages[package_d].markers[MAIN_GROUP] == parse_marker(
+        "sys_platform == 'darwin'"
+    )
+    assert solved_packages[package_b10].markers[MAIN_GROUP] == parse_marker(
+        "sys_platform != 'darwin'"
+    )
+    assert solved_packages[package_b20].markers[MAIN_GROUP] == parse_marker(
+        "sys_platform == 'darwin'"
+    )
+
+
+def test_solver_conditional_transitive_conflict_nested_independent_splits(
+    solver: Solver, repo: Repository, package: ProjectPackage
+) -> None:
+    """
+    Regression test for https://github.com/python-poetry/poetry/issues/5506.
+
+    Two independent version conflicts: one on B (distinguished only by
+    ``sys_platform``) and one on F (distinguished only by ``python_version``).
+    Resolving the first requires splitting on ``sys_platform``; the second
+    conflict then surfaces within each side and requires a further split on
+    ``python_version``. Each package must end up with exactly its own marker, with
+    no marker from the other conflict mixed in.
+    """
+    package.add_dependency(
+        Factory.create_dependency(
+            "C", {"version": "1.0", "markers": "sys_platform != 'darwin'"}
+        )
+    )
+    package.add_dependency(
+        Factory.create_dependency(
+            "D", {"version": "1.0", "markers": "sys_platform == 'darwin'"}
+        )
+    )
+    package.add_dependency(
+        Factory.create_dependency(
+            "E", {"version": "1.0", "markers": "python_version < '3.9'"}
+        )
+    )
+    package.add_dependency(
+        Factory.create_dependency(
+            "G", {"version": "1.0", "markers": "python_version >= '3.9'"}
+        )
+    )
+
+    package_c = get_package("C", "1.0")
+    package_c.add_dependency(Factory.create_dependency("B", "1.0"))
+    package_d = get_package("D", "1.0")
+    package_d.add_dependency(Factory.create_dependency("B", "2.0"))
+    package_e = get_package("E", "1.0")
+    package_e.add_dependency(Factory.create_dependency("F", "1.0"))
+    package_g = get_package("G", "1.0")
+    package_g.add_dependency(Factory.create_dependency("F", "2.0"))
+
+    package_b10 = get_package("B", "1.0")
+    package_b20 = get_package("B", "2.0")
+    package_f10 = get_package("F", "1.0")
+    package_f20 = get_package("F", "2.0")
+
+    for pkg in (
+        package_c,
+        package_d,
+        package_e,
+        package_g,
+        package_b10,
+        package_b20,
+        package_f10,
+        package_f20,
+    ):
+        repo.add_package(pkg)
+
+    transaction = solver.solve()
+
+    solved_packages = transaction.get_solved_packages()
+    assert solved_packages[package_b10].markers[MAIN_GROUP] == parse_marker(
+        "sys_platform != 'darwin'"
+    )
+    assert solved_packages[package_b20].markers[MAIN_GROUP] == parse_marker(
+        "sys_platform == 'darwin'"
+    )
+    assert solved_packages[package_f10].markers[MAIN_GROUP] == parse_marker(
+        "python_version < '3.9'"
+    )
+    assert solved_packages[package_f20].markers[MAIN_GROUP] == parse_marker(
+        "python_version >= '3.9'"
+    )
+
+
+def test_solver_conditional_transitive_conflict_overlapping_markers_still_fails(
+    solver: Solver, repo: Repository, package: ProjectPackage
+) -> None:
+    """
+    The #5506 recovery must only apply when the clashing requirements are never
+    active together. Here C and D apply under markers that can both be true at
+    once, so their incompatible requirements on B are a genuine conflict and
+    resolution must still fail.
+    """
+    package.add_dependency(
+        Factory.create_dependency(
+            "C", {"version": "1.0", "markers": "sys_platform != 'darwin'"}
+        )
+    )
+    package.add_dependency(
+        Factory.create_dependency(
+            "D", {"version": "1.0", "markers": "python_version >= '3.9'"}
+        )
+    )
+
+    package_c = get_package("C", "1.0")
+    package_c.add_dependency(Factory.create_dependency("B", "1.0"))
+    package_d = get_package("D", "1.0")
+    package_d.add_dependency(Factory.create_dependency("B", "2.0"))
+
+    repo.add_package(package_c)
+    repo.add_package(package_d)
+    repo.add_package(get_package("B", "1.0"))
+    repo.add_package(get_package("B", "2.0"))
+
+    with pytest.raises(SolverProblemError):
+        solver.solve()
+
+
 def test_solver_duplicate_dependencies_with_overlapping_markers_simple(
     solver: Solver, repo: Repository, package: ProjectPackage
 ) -> None:
@@ -2011,7 +2698,7 @@ def test_solver_duplicate_dependencies_with_overlapping_markers_complex(
     for dep in deps:
         opencv_package.add_dependency(dep)
 
-    for version in {"1.13.3", "1.21.2", "1.19.3", "1.14.5", "1.17.3"}:
+    for version in ("1.13.3", "1.21.2", "1.19.3", "1.14.5", "1.17.3"):
         repo.add_package(get_package("numpy", version))
     repo.add_package(opencv_package)
 
@@ -2023,85 +2710,58 @@ def test_solver_duplicate_dependencies_with_overlapping_markers_complex(
             {"job": "install", "package": opencv_package},
         ],
     )
-    opencv_requires = {dep.to_pep_508() for dep in ops[-1].package.requires}
-    expectation = (
-        {  # concise solution, but too expensive
-            (
-                "numpy (>=1.21.2) ;"
-                ' platform_system == "Darwin" and platform_machine == "arm64"'
-                ' and python_version >= "3.6" or python_version >= "3.10"'
-            ),
-            (
-                'numpy (>=1.19.3) ; python_version >= "3.9" and python_version < "3.10"'
-                ' and platform_system != "Darwin" or platform_system == "Linux"'
-                ' and platform_machine == "aarch64" and python_version < "3.10"'
-                ' and python_version >= "3.6" or python_version >= "3.9"'
-                ' and python_version < "3.10" and platform_machine != "arm64"'
-            ),
-            (
-                'numpy (>=1.17.3) ; python_version >= "3.8" and python_version < "3.9"'
-                ' and (platform_system != "Darwin" or platform_machine != "arm64")'
-                ' and (platform_system != "Linux" or platform_machine != "aarch64")'
-            ),
-            (
-                'numpy (>=1.14.5) ; python_version >= "3.7" and python_version < "3.8"'
-                ' and (platform_system != "Darwin" or platform_machine != "arm64")'
-                ' and (platform_system != "Linux" or platform_machine != "aarch64")'
-            ),
-            (
-                'numpy (>=1.13.3) ; python_version < "3.7"'
-                ' and (python_version < "3.6" or platform_system != "Darwin"'
-                ' or platform_machine != "arm64") and (python_version < "3.6"'
-                ' or platform_system != "Linux" or platform_machine != "aarch64")'
-            ),
-        },
-        {  # current solution
-            (
-                "numpy (>=1.21.2) ;"
-                ' python_version >= "3.6" and platform_system == "Darwin"'
-                ' and platform_machine == "arm64" or python_version >= "3.10"'
-            ),
-            (
-                'numpy (>=1.19.3) ; python_version >= "3.9" and python_version < "3.10"'
-                ' and platform_system != "Darwin" or python_version >= "3.9"'
-                ' and python_version < "3.10" and platform_machine != "arm64"'
-                ' or platform_system == "Linux" and python_version < "3.10"'
-                ' and platform_machine == "aarch64" and python_version >= "3.6"'
-            ),
-            (
-                'numpy (>=1.17.3) ; python_version < "3.9"'
-                ' and (platform_system != "Darwin" and platform_system != "Linux")'
-                ' and python_version >= "3.8" or python_version < "3.9"'
-                ' and platform_system != "Darwin" and python_version >= "3.8"'
-                ' and platform_machine != "aarch64" or python_version < "3.9"'
-                ' and platform_machine != "arm64" and python_version >= "3.8"'
-                ' and platform_system != "Linux" or python_version < "3.9"'
-                ' and (platform_machine != "arm64" and platform_machine != "aarch64")'
-                ' and python_version >= "3.8"'
-            ),
-            (
-                'numpy (>=1.14.5) ; python_version < "3.8"'
-                ' and (platform_system != "Darwin" and platform_system != "Linux")'
-                ' and python_version >= "3.7" or python_version < "3.8"'
-                ' and platform_system != "Darwin" and python_version >= "3.7"'
-                ' and platform_machine != "aarch64" or python_version < "3.8"'
-                ' and platform_machine != "arm64" and python_version >= "3.7"'
-                ' and platform_system != "Linux" or python_version < "3.8"'
-                ' and (platform_machine != "arm64" and platform_machine != "aarch64")'
-                ' and python_version >= "3.7"'
-            ),
-            (
-                'numpy (>=1.13.3) ; python_version < "3.6" or python_version < "3.7"'
-                ' and (platform_system != "Darwin" and platform_system != "Linux")'
-                ' or python_version < "3.7" and platform_system != "Darwin"'
-                ' and platform_machine != "aarch64" or python_version < "3.7"'
-                ' and platform_machine != "arm64" and platform_system != "Linux"'
-                ' or python_version < "3.7" and (platform_machine != "arm64"'
-                ' and platform_machine != "aarch64")'
-            ),
-        },
+
+    def get_markers(dependencies: Iterable[Dependency]) -> dict[str, BaseMarker]:
+        return {str(dep.constraint): dep.marker for dep in dependencies}
+
+    opencv_requires = ops[-1].package.requires
+    opencv_markers = get_markers(opencv_requires)
+
+    assert len(opencv_markers) == len(opencv_requires)
+    assert {dep.name for dep in opencv_requires} == {"numpy"}
+    assert set(opencv_markers) == {
+        ">=1.21.2",
+        ">=1.19.3",
+        ">=1.17.3",
+        ">=1.14.5",
+        ">=1.13.3",
+    }
+    assert get_marker_structure(opencv_markers[">=1.21.2"]) == get_marker_structure(
+        parse_marker(
+            ' platform_system == "Darwin" and platform_machine == "arm64"'
+            ' and python_version >= "3.6" or python_version >= "3.10"'
+        )
     )
-    assert opencv_requires in expectation
+    assert get_marker_structure(opencv_markers[">=1.19.3"]) == get_marker_structure(
+        parse_marker(
+            'python_version >= "3.6" and python_version < "3.10"'
+            ' and platform_system == "Linux" and platform_machine == "aarch64"'
+            ' or python_version == "3.9" and platform_machine != "arm64"'
+            ' or python_version == "3.9" and platform_system != "Darwin"'
+        )
+    )
+    assert get_marker_structure(opencv_markers[">=1.17.3"]) == get_marker_structure(
+        parse_marker(
+            'python_version == "3.8"'
+            ' and (platform_system != "Darwin" or platform_machine != "arm64")'
+            ' and (platform_system != "Linux" or platform_machine != "aarch64")'
+        )
+    )
+    assert get_marker_structure(opencv_markers[">=1.14.5"]) == get_marker_structure(
+        parse_marker(
+            'python_version == "3.7"'
+            ' and (platform_system != "Darwin" or platform_machine != "arm64")'
+            ' and (platform_system != "Linux" or platform_machine != "aarch64")'
+        )
+    )
+    assert get_marker_structure(opencv_markers[">=1.13.3"]) == get_marker_structure(
+        parse_marker(
+            'python_version < "3.7"'
+            ' and (python_version < "3.6" or platform_system != "Darwin"'
+            ' or platform_machine != "arm64") and (python_version < "3.6"'
+            ' or platform_system != "Linux" or platform_machine != "aarch64")'
+        )
+    )
 
 
 def test_duplicate_path_dependencies(
@@ -3442,7 +4102,9 @@ def test_direct_dependency_with_extras_from_explicit_and_transitive_dependency(
     repo.add_package(package_extra)  # extra only in default repo
 
     for version in lib_versions:
-        package_lib = get_package("lib", version)
+        package_lib = Package(
+            "lib", version, source_type="legacy", source_reference="explicit"
+        )
 
         dep_extra = get_dependency("extra", ">=1.0")
         package_lib.add_dependency(
@@ -3453,7 +4115,9 @@ def test_direct_dependency_with_extras_from_explicit_and_transitive_dependency(
         explicit_repo.add_package(package_lib)  # lib only in explicit repo
 
     for version in other_versions:
-        package_other = get_package("other", version)
+        package_other = Package(
+            "other", version, source_type="legacy", source_reference="explicit"
+        )
         package_other.add_dependency(Factory.create_dependency("lib", ">=1.0"))
         explicit_repo.add_package(package_other)  # other only in explicit repo
 
@@ -3461,12 +4125,18 @@ def test_direct_dependency_with_extras_from_explicit_and_transitive_dependency(
 
     transaction = solver.solve()
 
+    expected_lib = Package(
+        "lib", "2.0", source_type="legacy", source_reference="explicit"
+    )
+    expected_other = Package(
+        "other", "2.0", source_type="legacy", source_reference="explicit"
+    )
     check_solver_result(
         transaction,
         [
             {"job": "install", "package": get_package("extra", "1.0")},
-            {"job": "install", "package": get_package("lib", "2.0")},
-            {"job": "install", "package": get_package("other", "2.0")},
+            {"job": "install", "package": expected_lib},
+            {"job": "install", "package": expected_other},
         ],
     )
 
@@ -3513,7 +4183,9 @@ def test_direct_dependency_with_extras_from_explicit_and_transitive_dependency2(
     repo.add_package(package_other_extra)  # extra only in default repo
 
     for version in lib_versions:
-        package_lib = get_package("lib", version)
+        package_lib = Package(
+            "lib", version, source_type="legacy", source_reference="explicit"
+        )
 
         dep_extra = get_dependency("extra", ">=1.0")
         package_lib.add_dependency(
@@ -3534,7 +4206,9 @@ def test_direct_dependency_with_extras_from_explicit_and_transitive_dependency2(
         explicit_repo.add_package(package_lib)  # lib only in explicit repo
 
     for version in other_versions:
-        package_other = get_package("other", version)
+        package_other = Package(
+            "other", version, source_type="legacy", source_reference="explicit"
+        )
         package_other.add_dependency(
             Factory.create_dependency(
                 "lib", {"version": ">=1.0", "extras": ["other-extra"]}
@@ -3546,13 +4220,19 @@ def test_direct_dependency_with_extras_from_explicit_and_transitive_dependency2(
 
     transaction = solver.solve()
 
+    expected_lib = Package(
+        "lib", "2.0", source_type="legacy", source_reference="explicit"
+    )
+    expected_other = Package(
+        "other", "2.0", source_type="legacy", source_reference="explicit"
+    )
     check_solver_result(
         transaction,
         [
             {"job": "install", "package": get_package("other-extra", "1.0")},
             {"job": "install", "package": get_package("extra", "1.0")},
-            {"job": "install", "package": get_package("lib", "2.0")},
-            {"job": "install", "package": get_package("other", "2.0")},
+            {"job": "install", "package": expected_lib},
+            {"job": "install", "package": expected_other},
         ],
     )
 
@@ -3653,6 +4333,83 @@ def test_multiple_constraints_explicit_source_transitive_locked_use_latest(
     )
     assert ops[1].package.source_reference == "explicit1"
     assert ops[2].package.source_reference == "explicit2"
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_multiple_constraints_incomplete_explicit_source_transitive_locked(
+    package: ProjectPackage,
+    repo: Repository,
+    pool: RepositoryPool,
+    io: NullIO,
+    locked: bool,
+) -> None:
+    """
+    The root package depends on
+     * lib == 1.0+cu ; sys_platform == "linux" with source=explicit
+     * lib == 1.0 ; sys_platform == "darwin" with no explicit source
+     * other >= 1.0
+    "other" depends on "lib"
+
+    Since the source for lib 1.0+cu has the priority "explicit",
+    the default source must be chosen for lib 1.0.
+    Since the multiple constraints are incomplete - they are only defined for linux
+    and darwin, there is another hidden override that also requires lib via other.
+    In this hidden override lib 1.0 from the default source must be chosen
+    (because the other source has the priority "explicit").
+    """
+    package.add_dependency(
+        Factory.create_dependency(
+            "lib",
+            {
+                "version": "1.0+cu",
+                "source": "explicit",
+                "markers": "sys_platform == 'linux'",
+            },
+        )
+    )
+    package.add_dependency(
+        Factory.create_dependency(
+            "lib",
+            {
+                "version": "1.0",
+                "markers": "sys_platform == 'darwin'",
+            },
+        )
+    )
+    package.add_dependency(Factory.create_dependency("other", {"version": ">=1.0"}))
+
+    explicit_repo = Repository("explicit")
+    pool.add_repository(explicit_repo, priority=Priority.EXPLICIT)
+
+    package_lib_explicit = Package(
+        "lib", "1.0+cu", source_type="legacy", source_reference="explicit"
+    )
+    explicit_repo.add_package(package_lib_explicit)
+    package_lib_default = Package("lib", "1.0")
+    repo.add_package(package_lib_default)
+
+    package_other = Package("other", "1.5")
+    package_other.add_dependency(Factory.create_dependency("lib", ">=1.0"))
+    repo.add_package(package_other)
+
+    if locked:
+        # order does not matter because packages are sorted in the provider
+        # (latest first) so that the package from the explicit source is preferred
+        locked_packages = [package_lib_default, package_lib_explicit, package_other]
+    else:
+        locked_packages = []
+    solver = Solver(package, pool, [], locked_packages, io)
+
+    transaction = solver.solve()
+
+    check_solver_result(
+        transaction,
+        [
+            {"job": "install", "package": package_lib_default},
+            {"job": "install", "package": package_lib_explicit},
+            {"job": "install", "package": package_other},
+        ],
+    )
 
 
 def test_solver_discards_packages_with_empty_markers(
@@ -3953,7 +4710,7 @@ def test_solver_cannot_choose_another_version_for_url_dependencies(
     solver: Solver,
     repo: Repository,
     package: ProjectPackage,
-    http: type[httpretty.httpretty],
+    http: responses.RequestsMock,
     fixture_dir: FixtureDirGetter,
     tmp_path: Path,
 ) -> None:
@@ -3963,11 +4720,9 @@ def test_solver_cannot_choose_another_version_for_url_dependencies(
         fixture_dir("distributions") / "demo-0.1.0-py2.py3-none-any.whl", project_dir
     )
 
-    http.register_uri(
-        "GET",
+    http.get(
         "https://files.pythonhosted.org/demo-0.1.0-py2.py3-none-any.whl",
         body=Path(path).read_bytes(),
-        streaming=True,
     )
     pendulum = get_package("pendulum", "2.0.3")
     demo = get_package("demo", "0.0.8")
@@ -4024,7 +4779,12 @@ def test_solver_cannot_choose_url_dependency_for_explicit_source(
     )
 
     package_pendulum = get_package("pendulum", "1.4.4")
-    package_demo = get_package("demo", "0.1.0")
+    package_demo = Package(
+        "demo",
+        "0.1.0",
+        source_type="legacy" if explicit_source else None,
+        source_reference="repo" if explicit_source else None,
+    )
     package_demo_url = Package(
         "demo",
         "0.1.0",
@@ -4279,8 +5039,13 @@ def test_solver_can_resolve_python_restricted_package_dependencies(
     )
 
 
+@pytest.mark.parametrize("virtualenv_before_pre_commit", [False, True])
 def test_solver_should_not_raise_errors_for_irrelevant_transitive_python_constraints(
-    solver: Solver, repo: Repository, package: ProjectPackage
+    solver: Solver,
+    repo: Repository,
+    package: ProjectPackage,
+    mocker: MockerFixture,
+    virtualenv_before_pre_commit: bool,
 ) -> None:
     package.python_versions = "~2.7 || ^3.5"
     set_package_python_versions(solver.provider, "~2.7 || ^3.5")
@@ -4317,6 +5082,24 @@ def test_solver_should_not_raise_errors_for_irrelevant_transitive_python_constra
     repo.add_package(pre_commit)
     repo.add_package(importlib_resources)
     repo.add_package(importlib_resources_3_2_1)
+
+    def patched_choose_next(unsatisfied: list[Dependency]) -> Dependency:
+        order = (
+            ("root", "virtualenv", "pre-commit", "importlib-resources")
+            if virtualenv_before_pre_commit
+            else ("root", "pre-commit", "virtualenv", "importlib-resources")
+        )
+        for preferred in order:
+            for dep in unsatisfied:
+                if dep.name == preferred:
+                    return dep
+        raise RuntimeError
+
+    mocker.patch(
+        "poetry.mixology.version_solver.VersionSolver._choose_next",
+        side_effect=patched_choose_next,
+    )
+
     transaction = solver.solve()
 
     check_solver_result(
@@ -4327,6 +5110,72 @@ def test_solver_should_not_raise_errors_for_irrelevant_transitive_python_constra
             {"job": "install", "package": virtualenv},
         ],
     )
+
+
+@pytest.mark.parametrize("numpy_before_pandas", [False, True])
+@pytest.mark.parametrize("conflict", [False, True])
+def test_solver_should_not_raise_errors_for_irrelevant_transitive_python_constraints2(
+    solver: Solver,
+    repo: Repository,
+    package: ProjectPackage,
+    mocker: MockerFixture,
+    numpy_before_pandas: bool,
+    conflict: bool,
+) -> None:
+    """This time with overrides."""
+    package.python_versions = ">=3.6.2, <3.10"
+    set_package_python_versions(solver.provider, ">=3.6.2, <3.10")
+    package.add_dependency(Factory.create_dependency("pandas", ">=1"))
+    package.add_dependency(
+        Factory.create_dependency("numpy", {"version": ">=1.20.0", "python": ">=3.7"})
+    )
+    package.add_dependency(
+        Factory.create_dependency("numpy", {"version": "*", "python": "<3.7"})
+    )
+
+    pandas = get_package("pandas", "1.1.5")
+    pandas.add_dependency(Factory.create_dependency("numpy", ">=1.15"))
+
+    numpy_19 = get_package("numpy", "1.19")
+    numpy_19.python_versions = ">=3.6"
+    numpy_20 = get_package("numpy", "1.20")
+    numpy_20.python_versions = ">=3.8" if conflict else ">=3.7"
+
+    repo.add_package(pandas)
+    repo.add_package(numpy_19)
+    repo.add_package(numpy_20)
+
+    def patched_choose_next(unsatisfied: list[Dependency]) -> Dependency:
+        order = (
+            ("root", "pandas", "numpy")
+            if numpy_before_pandas
+            else ("root", "numpy", "pandas")
+        )
+        for preferred in order:
+            for dep in unsatisfied:
+                if dep.name == preferred:
+                    return dep
+        raise RuntimeError
+
+    mocker.patch(
+        "poetry.mixology.version_solver.VersionSolver._choose_next",
+        side_effect=patched_choose_next,
+    )
+
+    if conflict:
+        with pytest.raises(SolverProblemError):
+            solver.solve()
+    else:
+        transaction = solver.solve()
+
+        check_solver_result(
+            transaction,
+            [
+                {"job": "install", "package": numpy_19},
+                {"job": "install", "package": numpy_20},
+                {"job": "install", "package": pandas},
+            ],
+        )
 
 
 @pytest.mark.parametrize("is_locked", [False, True])
@@ -4435,8 +5284,8 @@ def test_solver_does_not_update_ref_of_locked_vcs_package(
 
     assert op.package.source_type == "git"
     assert op.package.source_reference == DEFAULT_SOURCE_REF
-    assert (
-        op.package.source_resolved_reference == locked_ref if is_locked else latest_ref
+    assert op.package.source_resolved_reference == (
+        locked_ref if is_locked else latest_ref
     )
 
 
@@ -4765,6 +5614,214 @@ def test_solver_resolves_duplicate_dependency_in_extra(
     )
 
 
+def test_solver_resolves_conflicting_dependency_in_root_extra(
+    package: ProjectPackage,
+    pool: RepositoryPool,
+    repo: Repository,
+    io: NullIO,
+) -> None:
+    package_a1 = get_package("A", "1.0")
+    package_a2 = get_package("A", "2.0")
+
+    dep = get_dependency("A", {"version": "1.0", "markers": "extra != 'foo'"})
+    package.add_dependency(dep)
+
+    dep_extra = get_dependency("A", "2.0", optional=True)
+    dep_extra._in_extras = [canonicalize_name("foo")]
+    package.extras = {canonicalize_name("foo"): [dep_extra]}
+    package.add_dependency(dep_extra)
+
+    repo.add_package(package_a1)
+    repo.add_package(package_a2)
+
+    solver = Solver(package, pool, [], [], io)
+    transaction = solver.solve()
+
+    check_solver_result(
+        transaction,
+        (
+            [
+                {"job": "install", "package": package_a1},
+                {"job": "install", "package": package_a2},
+            ]
+        ),
+    )
+    solved_packages = transaction.get_solved_packages()
+    assert solved_packages[package_a1].markers[MAIN_GROUP] == parse_marker(
+        "extra != 'foo'"
+    )
+    assert solved_packages[package_a2].markers[MAIN_GROUP] == parse_marker(
+        "extra == 'foo'"
+    )
+
+
+@pytest.mark.parametrize("with_shared_dependency", [False, True])
+def test_solver_locks_versions_selected_by_a_root_extra(
+    package: ProjectPackage,
+    pool: RepositoryPool,
+    repo: Repository,
+    io: NullIO,
+    with_shared_dependency: bool,
+) -> None:
+    package_a1 = get_package("A", "1.0")
+    package_a2 = get_package("A", "2.0")
+    foo = canonicalize_name("foo")
+    dep_extra = get_dependency("A", "1.0", optional=True)
+    dep_extra._in_extras = [foo]
+    package.extras = {foo: [dep_extra]}
+    package.add_dependency(get_dependency("A", ">=1.0"))
+    package.add_dependency(dep_extra)
+    repo.add_package(package_a1)
+    repo.add_package(package_a2)
+
+    package_b = get_package("B", "1.0")
+    package_c1 = get_package("C", "1.0")
+    package_c2 = get_package("C", "2.0")
+    if with_shared_dependency:
+        # B remains required in both branches, but which C satisfies it depends on A.
+        package.add_dependency(get_dependency("B", "*"))
+        package_a1.add_dependency(get_dependency("C", "1.0"))
+        package_b.add_dependency(get_dependency("C", ">=1.0"))
+        for candidate in (package_b, package_c1, package_c2):
+            repo.add_package(candidate)
+
+    solved = Solver(package, pool, [], [], io).solve().get_solved_packages()
+    assert solved[package_a1].markers[MAIN_GROUP] == parse_marker("extra == 'foo'")
+    assert solved[package_a2].markers[MAIN_GROUP] == parse_marker("extra != 'foo'")
+    if with_shared_dependency:
+        assert solved[package_b].markers[MAIN_GROUP].is_any()
+        assert solved[package_c1].markers[MAIN_GROUP] == parse_marker("extra == 'foo'")
+        assert solved[package_c2].markers[MAIN_GROUP] == parse_marker("extra != 'foo'")
+
+
+def test_solver_covers_unmatched_root_markers_with_different_child_extras(
+    package: ProjectPackage,
+    pool: RepositoryPool,
+    repo: Repository,
+    io: NullIO,
+) -> None:
+    package_a = get_package("A", "1.0")
+    package_a.extras = {canonicalize_name(extra): [] for extra in ("win", "linux")}
+    package_b = get_package("B", "1.0")
+    repo.add_package(package_a)
+    repo.add_package(package_b)
+
+    foo = canonicalize_name("foo")
+    root_extra = []
+    for extra, platform in (("win", "win32"), ("linux", "linux")):
+        dep = get_dependency(
+            "A",
+            {"extras": [extra], "markers": f"sys_platform == '{platform}'"},
+            optional=True,
+        )
+        dep._in_extras = [foo]
+        root_extra.append(dep)
+        package.add_dependency(dep)
+    package.extras = {foo: root_extra}
+    package.add_dependency(get_dependency("B", "*"))
+
+    solved = Solver(package, pool, [], [], io).solve().get_solved_packages()
+    assert solved[package_b].markers[MAIN_GROUP].is_any()
+    marker = solved[package_a].markers[MAIN_GROUP]
+    assert marker.validate({"extra": {foo}, "sys_platform": "linux"})
+    assert marker.validate({"extra": {foo}, "sys_platform": "win32"})
+    assert not marker.validate({"extra": set(), "sys_platform": "linux"})
+    assert not marker.validate({"extra": {foo}, "sys_platform": "darwin"})
+
+
+def test_solver_resolves_conflicting_dependency_in_root_extras(
+    package: ProjectPackage,
+    pool: RepositoryPool,
+    repo: Repository,
+    io: NullIO,
+) -> None:
+    package_a1 = get_package("A", "1.0")
+    package_a2 = get_package("A", "2.0")
+
+    dep_extra1 = get_dependency(  # extra == 'foo' is implicit via _in_extras!
+        "A", {"version": "1.0", "markers": "extra != 'bar'"}, optional=True
+    )
+    dep_extra1._in_extras = [canonicalize_name("foo")]
+    package.add_dependency(dep_extra1)
+
+    dep_extra2 = get_dependency(  # extra == 'bar' is implicit via _in_extras!
+        "A", {"version": "2.0", "markers": "extra != 'foo'"}, optional=True
+    )
+    dep_extra2._in_extras = [canonicalize_name("bar")]
+    package.extras = {
+        canonicalize_name("foo"): [dep_extra1],
+        canonicalize_name("bar"): [dep_extra2],
+    }
+    package.add_dependency(dep_extra1)
+    package.add_dependency(dep_extra2)
+
+    repo.add_package(package_a1)
+    repo.add_package(package_a2)
+
+    solver = Solver(package, pool, [], [], io)
+    transaction = solver.solve()
+
+    check_solver_result(
+        transaction,
+        (
+            [
+                {"job": "install", "package": package_a1},
+                {"job": "install", "package": package_a2},
+            ]
+        ),
+    )
+    solved_packages = transaction.get_solved_packages()
+    assert solved_packages[package_a1].markers[MAIN_GROUP] == parse_marker(
+        "extra == 'foo' and extra != 'bar'"
+    )
+    assert solved_packages[package_a2].markers[MAIN_GROUP] == parse_marker(
+        "extra == 'bar' and extra != 'foo'"
+    )
+
+
+@pytest.mark.parametrize("with_extra", [False, True])
+def test_solver_resolves_duplicate_dependency_in_root_extra_for_installation(
+    package: ProjectPackage,
+    pool: RepositoryPool,
+    repo: Repository,
+    io: NullIO,
+    with_extra: bool,
+) -> None:
+    """
+    Without extras, a newer version of A can be chosen than with root extras.
+    """
+    extra = [canonicalize_name("foo")] if with_extra else []
+
+    package_a1 = get_package("A", "1.0")
+    package_a2 = get_package("A", "2.0")
+
+    dep = get_dependency("A", ">=1.0")
+    package.add_dependency(dep)
+
+    dep_extra = get_dependency("A", "^1.0", optional=True)
+    dep_extra.marker = parse_marker("extra == 'foo'")
+    package.extras = {canonicalize_name("foo"): [dep_extra]}
+    package.add_dependency(dep_extra)
+
+    repo.add_package(package_a1)
+    repo.add_package(package_a2)
+
+    solver = Solver(
+        package, pool, [], [package_a1, package_a2], io, active_root_extras=extra
+    )
+    with solver.use_environment(MockEnv()):
+        transaction = solver.solve()
+
+    check_solver_result(
+        transaction,
+        (
+            [
+                {"job": "install", "package": package_a1 if with_extra else package_a2},
+            ]
+        ),
+    )
+
+
 def test_solver_resolves_duplicate_dependencies_with_restricted_extras(
     package: ProjectPackage,
     pool: RepositoryPool,
@@ -4804,3 +5861,387 @@ def test_solver_resolves_duplicate_dependencies_with_restricted_extras(
             ]
         ),
     )
+
+
+@pytest.mark.parametrize(
+    ("python_versions", "extras", "expected"),
+    [
+        ("==3.12.*", ["dask"], {"3.12": "2021.3.0"}),
+        ("==3.12.*", [], {"3.12": "2021.12.0"}),
+        (
+            ">=3.6,<3.13",
+            ["dask"],
+            {"3.6": "2021.12.0", "3.7": "2021.12.0", "3.12": "2021.3.0"},
+        ),
+    ],
+)
+def test_solver_applies_python_constraints_with_selected_extras(
+    package: ProjectPackage,
+    pool: RepositoryPool,
+    repo: Repository,
+    io: NullIO,
+    python_versions: str,
+    extras: list[str],
+    expected: dict[str, str],
+) -> None:
+    package.python_versions = python_versions
+    package.add_dependency(
+        Factory.create_dependency(
+            "apache-airflow", {"version": "2.0.2", "extras": extras}
+        )
+    )
+    package.add_dependency(get_dependency("dask", "*"))
+
+    airflow = PackageInfo(
+        name="apache-airflow",
+        version="2.0.2",
+        requires_python="~=3.6",
+        requires_dist=[
+            'dask (<2021.3.1); python_version > "3.7" and extra == "dask"',
+            'dask (>=2.9.0); python_version >= "3.7" and extra == "dask"',
+        ],
+    ).to_package()
+    repo.add_package(airflow)
+    repo.add_package(get_package("dask", "2021.3.0"))
+    repo.add_package(get_package("dask", "2021.12.0"))
+
+    solved = Solver(package, pool, [], [], io).solve().get_solved_packages()
+
+    for python_version, version in expected.items():
+        environment = {
+            "python_version": python_version,
+            "python_full_version": f"{python_version}.0",
+        }
+        assert [
+            str(candidate.version)
+            for candidate, info in solved.items()
+            if candidate.name == "dask"
+            and info.get_marker({MAIN_GROUP}).validate(environment)
+        ] == [version]
+
+
+@pytest.mark.parametrize(
+    ("python_versions", "requirements", "expected"),
+    [
+        (
+            "==3.12.*",
+            [
+                'leaf>=2; extra == "foo"',
+                'leaf<2; extra == "foo" and (python_version < "3.10" or extra == "bar")',
+            ],
+            {"3.12": "2.0"},
+        ),
+        (
+            ">=3.9,<3.13",
+            [
+                'leaf<2; extra == "foo" and (python_version < "3.10" or extra == "bar")',
+                'leaf>=2; extra == "foo" and python_version >= "3.10" and extra != "bar"',
+            ],
+            {"3.9": "1.0", "3.12": "2.0"},
+        ),
+    ],
+    ids=["impossible-conflict", "disjoint-pin-markers"],
+)
+def test_solver_limits_override_markers_to_the_owners_extras(
+    package: ProjectPackage,
+    pool: RepositoryPool,
+    repo: Repository,
+    io: NullIO,
+    python_versions: str,
+    requirements: list[str],
+    expected: dict[str, str],
+) -> None:
+    package.python_versions = python_versions
+    package.add_dependency(Dependency.create_from_pep_508("toolkit[all]"))
+    repo.add_package(
+        PackageInfo(
+            name="toolkit",
+            version="1.0",
+            requires_dist=['toolkit[foo]; extra == "all"', *requirements],
+        ).to_package()
+    )
+    repo.add_package(get_package("leaf", "1.0"))
+    repo.add_package(get_package("leaf", "2.0"))
+
+    solved = Solver(package, pool, [], [], io).solve().get_solved_packages()
+
+    for python_version, version in expected.items():
+        environment = {
+            "python_version": python_version,
+            "python_full_version": f"{python_version}.0",
+        }
+        assert [
+            str(candidate.version)
+            for candidate, info in solved.items()
+            if candidate.name == "leaf"
+            and info.get_marker({MAIN_GROUP}).validate(environment)
+        ] == [version]
+
+
+def test_solver_keeps_platform_branches_disjoint_for_dependency_extras(
+    solver: Solver,
+    package: ProjectPackage,
+    repo: Repository,
+    create_package: PackageFactory,
+) -> None:
+    package.add_dependency(get_dependency("toolkit", {"extras": ["all"]}))
+    package.add_dependency(get_dependency("consumer"))
+    pinned = create_package("lib", "1.0")
+    create_package("lib", "2.0")
+    toolkit = PackageInfo(
+        name="toolkit",
+        version="1.0",
+        requires_dist=[
+            'toolkit[cublas,nvrtc]; extra == "all"',
+            'lib==1.0; platform_machine == "x86_64" and extra == "cublas"',
+            'lib==1.0; platform_machine == "x86_64" and extra == "nvrtc"',
+        ],
+    ).to_package()
+    repo.add_package(toolkit)
+    create_package(
+        "consumer",
+        dependencies=[Dependency.create_from_pep_508('lib; sys_platform == "linux"')],
+    )
+
+    solved = solver.solve().get_solved_packages()
+
+    # The duplicates merge into one requirement, which does not split the solve:
+    # lib 2.0 is not selected on other platforms, as with a single requirement.
+    assert [candidate for candidate in solved if candidate.name == "lib"] == [pinned]
+
+    (requirement,) = next(
+        candidate for candidate in solved if candidate == toolkit
+    ).requires
+    for extra in ("cublas", "nvrtc"):
+        assert requirement.marker.validate(
+            {"platform_machine": "x86_64", "extra": {extra}}
+        )
+    assert not requirement.marker.validate(
+        {"platform_machine": "x86_64", "extra": set()}
+    )
+
+
+def test_solver_keeps_leftover_branch_disjoint_for_dependency_extras(
+    solver: Solver,
+    package: ProjectPackage,
+    repo: Repository,
+    create_package: PackageFactory,
+) -> None:
+    package.add_dependency(get_dependency("toolkit", {"extras": ["all"]}))
+    package.add_dependency(get_dependency("consumer"))
+    x86 = create_package("lib", "1.0")
+    arm = create_package("lib", "1.1")
+    fallback = create_package("lib", "2.0")
+    repo.add_package(
+        PackageInfo(
+            name="toolkit",
+            version="1.0",
+            requires_dist=[
+                'toolkit[cublas,nvrtc]; extra == "all"',
+                'lib==1.0; platform_machine == "x86_64" and extra == "cublas"',
+                'lib==1.1; platform_machine == "aarch64" and extra == "nvrtc"',
+            ],
+        ).to_package()
+    )
+    create_package(
+        "consumer",
+        dependencies=[Dependency.create_from_pep_508('lib; sys_platform == "linux"')],
+    )
+
+    solved = solver.solve().get_solved_packages()
+
+    for machine, expected in (
+        ("x86_64", x86),
+        ("aarch64", arm),
+        ("ppc64le", fallback),
+    ):
+        environment = {"sys_platform": "linux", "platform_machine": machine}
+        assert {
+            candidate
+            for candidate, info in solved.items()
+            if candidate.name == "lib"
+            and info.get_marker({MAIN_GROUP}).validate(environment)
+        } == {expected}
+
+
+def test_solver_keeps_extras_from_different_packages_separate(
+    solver: Solver,
+    package: ProjectPackage,
+    repo: Repository,
+    create_package: PackageFactory,
+) -> None:
+    package.add_dependency(get_dependency("toolkit", {"extras": ["pinned"]}))
+    package.add_dependency(get_dependency("consumer", {"extras": ["shared"]}))
+    pinned = create_package("lib", "1.0")
+    fallback = create_package("lib", "2.0")
+    toolkit = PackageInfo(
+        name="toolkit",
+        version="1.0",
+        requires_dist=[
+            'lib; extra == "pinned"',
+            (
+                'lib==1.0; extra == "pinned" and'
+                ' (platform_machine == "x86_64" or extra == "shared")'
+            ),
+        ],
+    ).to_package()
+    repo.add_package(toolkit)
+    essential = create_package("essential")
+    consumer = create_package("consumer", extras={"shared": ["essential"]})
+
+    solved = solver.solve().get_solved_packages()
+
+    for machine, expected in (("x86_64", pinned), ("aarch64", fallback)):
+        assert {
+            candidate
+            for candidate, info in solved.items()
+            if info.get_marker({MAIN_GROUP}).validate({"platform_machine": machine})
+        } == {toolkit, consumer, essential, expected}
+
+
+def test_solver_keeps_packages_outside_dependency_override_regions(
+    solver: Solver, package: ProjectPackage, create_package: PackageFactory
+) -> None:
+    package.add_dependency(Dependency.create_from_pep_508("toolkit[optimized]"))
+    package.add_dependency(get_dependency("common"))
+    create_package("common")
+    create_package("adapter", extras={"intel": ["intel-lib"], "arm": ["arm-lib"]})
+    create_package(
+        "toolkit",
+        extras={
+            "optimized": [
+                'adapter[intel]; platform_machine == "x86_64"',
+                'adapter[arm]; platform_machine == "aarch64"',
+            ],
+        },
+    )
+
+    solved = solver.solve().get_solved_packages()
+
+    for platform, selected in (
+        ("x86_64", {"adapter", "intel-lib"}),
+        ("aarch64", {"adapter", "arm-lib"}),
+        ("s390x", set()),
+    ):
+        assert {
+            candidate.name
+            for candidate, info in solved.items()
+            if info.get_marker({MAIN_GROUP}).validate({"platform_machine": platform})
+        } == {"toolkit", "common"} | selected
+
+
+def test_solver_resolves_duplicate_extra_dependencies_missing_from_requires(
+    package: ProjectPackage,
+    pool: RepositoryPool,
+    repo: Repository,
+    io: NullIO,
+) -> None:
+    """
+    Same shape as test_solver_resolves_duplicate_dependencies_with_restricted_extras,
+    but neither same-named dependency is added to package_a's own `requires`
+    (only `extras`), simulating a package reused from the lock file whose
+    `requires` was pruned down to whatever extras were active during an
+    earlier resolution (regression test for #10314).
+    """
+    package.add_dependency(
+        Factory.create_dependency("A", {"version": "*", "extras": ["foo"]})
+    )
+
+    package_a = Package("A", "1.0", source_type="url", source_url="https://example.org")
+    package_b1 = get_package("B", "1.0")
+    package_b2 = get_package("B", "2.0")
+
+    dep1 = get_dependency("B", "^1.0", optional=True)
+    dep1.marker = parse_marker("sys_platform == 'win32' and extra == 'foo'")
+    dep2 = get_dependency("B", "^2.0", optional=True)
+    dep2.marker = parse_marker("sys_platform == 'linux' and extra == 'foo'")
+    package_a.extras = {canonicalize_name("foo"): [dep1, dep2]}
+
+    repo.add_package(package_b1)
+    repo.add_package(package_b2)
+
+    solver = Solver(package, pool, [], [package_a], io)
+    transaction = solver.solve()
+
+    check_solver_result(
+        transaction,
+        (
+            [
+                {"job": "install", "package": package_b1},
+                {"job": "install", "package": package_b2},
+                {"job": "install", "package": package_a},
+            ]
+        ),
+    )
+
+
+def test_solver_resolves_optional_dependencies_and_group_with_extras(
+    package: ProjectPackage,
+    pool: RepositoryPool,
+    repo: Repository,
+    io: NullIO,
+) -> None:
+    """Regression test for https://github.com/python-poetry/poetry/issues/10447."""
+    dep_alchemy = get_dependency("A", "*", optional=True)
+    dep_alchemy._in_extras = [canonicalize_name("alchemy")]
+    dep_databases = get_dependency("A", "*", optional=True)
+    dep_databases._in_extras = [canonicalize_name("databases")]
+    package.extras = {
+        canonicalize_name("alchemy"): [dep_alchemy],
+        canonicalize_name("databases"): [dep_databases],
+    }
+    package.add_dependency(dep_alchemy)
+    package.add_dependency(dep_databases)
+    package.add_dependency(
+        Factory.create_dependency(
+            "A", {"version": "*", "extras": ["mypy"]}, groups=["test"]
+        )
+    )
+
+    package_a = get_package("A", "1.0")
+    package_a.extras = {canonicalize_name("mypy"): []}
+    repo.add_package(package_a)
+
+    solver = Solver(package, pool, [], [], io)
+    transaction = solver.solve()
+
+    check_solver_result(
+        transaction,
+        [{"job": "install", "package": package_a}],
+    )
+
+
+def test_solver_logs_age_filtered_versions_on_failure(
+    mocker: MockerFixture, pool: RepositoryPool, solver: Solver
+) -> None:
+    """
+    When the solver fails with a SolverProblemError, it should call
+    RepositoryPool.log_age_filtered_versions(level="warning", reset=True).
+    """
+    log_age_filtered_versions_spy = mocker.spy(pool, "log_age_filtered_versions")
+
+    # Force a SolverProblemError from solve()
+    mock_solve = mocker.patch.object(
+        solver, "_solve", side_effect=SolverProblemError(mocker.MagicMock())
+    )
+
+    with pytest.raises(SolverProblemError):
+        solver.solve()
+
+    mock_solve.assert_called_once()
+    log_age_filtered_versions_spy.assert_called_once_with(level="warning", reset=True)
+
+
+def test_solver_logs_age_filtered_versions_on_success(
+    mocker: MockerFixture, pool: RepositoryPool, solver: Solver
+) -> None:
+    """
+    When the solver succeeds, it should call
+    RepositoryPool.log_age_filtered_versions(level="info", reset=True).
+    """
+    log_age_filtered_versions_spy = mocker.spy(pool, "log_age_filtered_versions")
+    mocker.patch.object(solver, "_solve", return_value=mocker.MagicMock())
+
+    solver.solve()
+
+    log_age_filtered_versions_spy.assert_called_once_with(level="info", reset=True)

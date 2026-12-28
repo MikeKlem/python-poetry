@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import shutil
+import uuid
 
 from subprocess import CalledProcessError
 from typing import TYPE_CHECKING
@@ -70,7 +72,7 @@ def demo_setup(source_dir: Path) -> Path:
 def demo_setup_cfg(source_dir: Path) -> Path:
     setup_cfg = source_dir / "setup.cfg"
     setup_cfg.write_text(
-        "\n".join(
+        "\n".join(  # noqa: FLY002
             [
                 "[metadata]",
                 "name = demo",
@@ -194,6 +196,46 @@ def test_info_from_sdist_no_pkg_info(fixture_dir: FixtureDirGetter) -> None:
     assert info._source_url == path.resolve().as_posix()
 
 
+def test_info_from_sdist_name_ending_in_suffix_chars(tmp_path: Path) -> None:
+    """rstrip(".tar.gz") strips individual characters from the set {.,t,a,r,g,z}
+    rather than the suffix string.  This test uses a package name whose version
+    ends in 'a' (an alpha release) so that rstrip would eat the 'a', producing
+    the wrong directory name.  removesuffix does not have this problem.
+    """
+    import tarfile
+
+    # "pkg-1.0a" ends with 'a', which is in the char set {.,t,a,r,g,z}.
+    # rstrip(".tar.gz") would wrongly produce "pkg-1.0" instead of "pkg-1.0a".
+    sdist_name = "pkg-1.0a.tar.gz"
+    inner_dir = "pkg-1.0a"
+
+    # Build a minimal sdist with multiple top-level entries so the
+    # fallback path (name.removesuffix(suffix)) is exercised.
+    sdist_path = tmp_path / sdist_name
+    content_dir = tmp_path / "content"
+    pkg_dir = content_dir / inner_dir
+    pkg_dir.mkdir(parents=True)
+
+    pyproject = pkg_dir / "pyproject.toml"
+    pyproject.write_text(
+        '[project]\nname = "pkg"\nversion = "1.0a"\n'
+        "[build-system]\n"
+        'requires = ["setuptools"]\n'
+        'build-backend = "setuptools.build_meta"\n',
+        encoding="utf-8",
+    )
+    # Add a second top-level entry to force the fallback path
+    (content_dir / "extra-file.txt").write_text("force fallback", encoding="utf-8")
+
+    with tarfile.open(sdist_path, "w:gz") as tf:
+        tf.add(pkg_dir, arcname=inner_dir)
+        tf.add(content_dir / "extra-file.txt", arcname="extra-file.txt")
+
+    info = PackageInfo.from_sdist(sdist_path)
+    assert info.name == "pkg"
+    assert info.version == "1.0a0"
+
+
 def test_info_from_wheel(demo_wheel: Path) -> None:
     info = PackageInfo.from_wheel(demo_wheel)
     demo_check_info(info)
@@ -201,12 +243,20 @@ def test_info_from_wheel(demo_wheel: Path) -> None:
     assert info._source_url == demo_wheel.resolve().as_posix()
 
 
-def test_info_from_wheel_metadata_version_23(fixture_dir: FixtureDirGetter) -> None:
+@pytest.mark.parametrize("version", ["23", "24", "299"])
+def test_info_from_wheel_metadata_versions(
+    version: str, fixture_dir: FixtureDirGetter
+) -> None:
     path = (
         fixture_dir("distributions")
-        / "demo_metadata_version_23-0.1.0-py2.py3-none-any.whl"
+        / f"demo_metadata_version_{version}-0.1.0-py2.py3-none-any.whl"
     )
-    info = PackageInfo.from_wheel(path)
+    with (
+        pytest.warns(NewMetadataVersion)
+        if version == "299"
+        else contextlib.nullcontext()
+    ):
+        info = PackageInfo.from_wheel(path)
     demo_check_info(info)
     assert info._source_type == "file"
     assert info._source_url == path.resolve().as_posix()
@@ -319,7 +369,8 @@ def test_info_no_setup_pkg_info_no_deps_dynamic(fixture_dir: FixtureDirGetter) -
 def test_info_setup_simple(mocker: MockerFixture, demo_setup: Path) -> None:
     spy = mocker.spy(VirtualEnv, "run")
     info = PackageInfo.from_directory(demo_setup)
-    assert spy.call_count == 4
+
+    assert spy.call_count == 3
     demo_check_info(info, requires_dist={"package"})
 
 
@@ -331,14 +382,23 @@ def test_info_setup_complex(demo_setup_complex: Path) -> None:
 def test_info_setup_complex_pep517_error(
     mocker: MockerFixture, demo_setup_complex: Path
 ) -> None:
+    output = uuid.uuid4().hex
     mocker.patch(
         "build.ProjectBuilder.from_isolated_env",
         autospec=True,
-        side_effect=BuildBackendException(CalledProcessError(1, "mock", output="mock")),
+        side_effect=BuildBackendException(CalledProcessError(1, "mock", output=output)),
     )
 
-    with pytest.raises(PackageInfoError):
+    with pytest.raises(PackageInfoError) as exc:
         PackageInfo.from_directory(demo_setup_complex)
+
+    text = str(exc.value)
+    assert "Command 'mock' returned non-zero exit status 1." in text
+    assert output in text
+    assert (
+        "This error originates from the build backend, and is likely not a problem with poetry"
+        in text
+    )
 
 
 def test_info_setup_complex_pep517_legacy(

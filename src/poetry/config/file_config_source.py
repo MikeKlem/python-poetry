@@ -1,19 +1,21 @@
 from __future__ import annotations
 
+import copy
+
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 from typing import Any
 
-from tomlkit import document
-from tomlkit import table
+from tomlrt import Document
 
 from poetry.config.config_source import ConfigSource
+from poetry.config.config_source import PropertyNotFoundError
+from poetry.config.config_source import split_key
 
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-
-    from tomlkit.toml_document import TOMLDocument
+    from collections.abc import Sequence
 
     from poetry.toml.file import TOMLFile
 
@@ -30,46 +32,46 @@ class FileConfigSource(ConfigSource):
     def file(self) -> TOMLFile:
         return self._file
 
-    def add_property(self, key: str, value: Any) -> None:
-        with self.secure() as toml:
-            config: dict[str, Any] = toml
-            keys = key.split(".")
+    def get_property(self, key: str | Sequence[str]) -> Any:
+        config = self.file.read() if self.file.exists() else Document()
+        try:
+            return config.entry(key)
+        except KeyError:
+            keys = split_key(key)
+            raise PropertyNotFoundError(f"Key {'.'.join(keys)} not in config")
 
-            for i, key in enumerate(keys):
-                if key not in config and i < len(keys) - 1:
-                    config[key] = table()
+    def add_property(self, key: str | Sequence[str], value: Any) -> None:
+        with self.secure() as config:
+            config.install(key, value)
 
-                if i == len(keys) - 1:
-                    config[key] = value
-                    break
+    def remove_property(self, key: str | Sequence[str]) -> None:
+        with self.secure() as config:
+            keys = split_key(key)
 
-                config = config[key]
-
-    def remove_property(self, key: str) -> None:
-        with self.secure() as toml:
-            config: dict[str, Any] = toml
-            keys = key.split(".")
-
-            current_config = config
-            for i, key in enumerate(keys):
-                if key not in current_config:
+            # Descend to the leaf, recording the (parent, key) at each step.
+            stack = []
+            current = config
+            for sub_key in keys:
+                if sub_key not in current:
                     return
+                stack.append((current, sub_key))
+                current = current[sub_key]
 
-                if i == len(keys) - 1:
-                    del current_config[key]
-
+            # Delete the leaf, then walk back up pruning any now-empty parents.
+            while stack:
+                parent, sub_key = stack.pop()
+                del parent[sub_key]
+                if parent:
                     break
-
-                current_config = current_config[key]
 
     @contextmanager
-    def secure(self) -> Iterator[TOMLDocument]:
+    def secure(self) -> Iterator[Document]:
         if self.file.exists():
             initial_config = self.file.read()
-            config = self.file.read()
+            config = copy.copy(initial_config)
         else:
-            initial_config = document()
-            config = document()
+            initial_config = Document()
+            config = Document()
 
         new_file = not self.file.exists()
 

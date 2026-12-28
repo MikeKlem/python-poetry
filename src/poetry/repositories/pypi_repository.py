@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 
 from typing import TYPE_CHECKING
@@ -9,9 +10,11 @@ import requests
 import requests.adapters
 
 from cachecontrol.controller import logger as cache_control_logger
+from poetry.core.packages.dependency import Dependency
 from poetry.core.packages.package import Package
 from poetry.core.packages.utils.link import Link
 from poetry.core.version.exceptions import InvalidVersionError
+from poetry.core.version.requirements import InvalidRequirementError
 
 from poetry.repositories.exceptions import PackageNotFoundError
 from poetry.repositories.http_repository import HTTPRepository
@@ -27,7 +30,8 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from packaging.utils import NormalizedName
     from poetry.core.constraints.version import Version
-    from poetry.core.constraints.version import VersionConstraint
+
+    from poetry.config.config import Config
 
 SUPPORTED_PACKAGE_TYPES = {"sdist", "bdist_wheel"}
 
@@ -36,13 +40,16 @@ class PyPiRepository(HTTPRepository):
     def __init__(
         self,
         url: str = "https://pypi.org/",
+        *,
+        config: Config | None = None,
         disable_cache: bool = False,
-        fallback: bool = True,
         pool_size: int = requests.adapters.DEFAULT_POOLSIZE,
+        fallback: bool = True,
     ) -> None:
         super().__init__(
             "PyPI",
             url.rstrip("/") + "/simple/",
+            config=config,
             disable_cache=disable_cache,
             pool_size=pool_size,
         )
@@ -50,7 +57,7 @@ class PyPiRepository(HTTPRepository):
         self._base_url = url
         self._fallback = fallback
 
-    def search(self, query: str) -> list[Package]:
+    def search(self, query: str | list[str]) -> list[Package]:
         results = []
 
         response = requests.get(
@@ -71,6 +78,18 @@ class PyPiRepository(HTTPRepository):
                     level="debug",
                 )
 
+        if not results:
+            # in cases like PyPI search might not be available, we fallback to explicit searches
+            # to allow for a nicer ux rather than finding nothing at all
+            # see: https://discuss.python.org/t/fastly-interfering-with-pypi-search/73597/6
+            #
+            tokens = query if isinstance(query, list) else [query]
+            for token in tokens:
+                with contextlib.suppress(InvalidRequirementError):
+                    results.extend(
+                        self.find_packages(Dependency.create_from_pep_508(token))
+                    )
+
         return results
 
     def get_package_info(self, name: NormalizedName) -> dict[str, Any]:
@@ -82,25 +101,10 @@ class PyPiRepository(HTTPRepository):
         """
         return self._get_package_info(name)
 
-    def _find_packages(
-        self, name: NormalizedName, constraint: VersionConstraint
-    ) -> list[Package]:
-        """
-        Find packages on the remote server.
-        """
-        try:
-            json_page = self.get_page(name)
-        except PackageNotFoundError:
-            self._log(f"No packages found for {name}", level="debug")
-            return []
-
-        versions = [
-            (version, json_page.yanked(name, version))
-            for version in json_page.versions(name)
-            if constraint.allows(version)
-        ]
-
-        return [Package(name, version, yanked=yanked) for version, yanked in versions]
+    def _package(
+        self, name: NormalizedName, version: Version, yanked: str | bool
+    ) -> Package:
+        return Package(name, version, yanked=yanked)
 
     def _get_package_info(self, name: NormalizedName) -> dict[str, Any]:
         headers = {"Accept": "application/vnd.pypi.simple.v1+json"}
@@ -158,8 +162,13 @@ class PyPiRepository(HTTPRepository):
                     {
                         "file": file_info["filename"],
                         "hash": "sha256:" + file_info["digests"]["sha256"],
+                        "url": file_info["url"],
                     }
                 )
+                if (size := file_info.get("size")) is not None:
+                    files[-1]["size"] = size
+                if upload_time := file_info.get("upload_time_iso_8601"):
+                    files[-1]["upload_time"] = upload_time
         data.files = files
 
         if self._fallback and data.requires_dist is None:
@@ -174,7 +183,7 @@ class PyPiRepository(HTTPRepository):
             # dependencies by introspecting packages.
             page = self.get_page(name)
             links = list(page.links_for_version(name, version))
-            info = self._get_info_from_links(links)
+            info = self._get_info_from_links(links, ignore_yanked=not data.yanked)
 
             data.requires_dist = info.requires_dist
 

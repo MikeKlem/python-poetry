@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shutil
+import sys
 
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -29,9 +30,6 @@ from poetry.puzzle.exceptions import SolverProblemError
 from poetry.repositories import Repository
 from poetry.repositories import RepositoryPool
 from poetry.repositories.installed_repository import InstalledRepository
-from poetry.utils.env import Env
-from poetry.utils.env import EnvManager
-from poetry.utils.env import MockEnv
 from tests.helpers import mock_metadata_entry_points
 
 
@@ -40,6 +38,7 @@ if TYPE_CHECKING:
     from pytest_mock import MockerFixture
 
     from poetry.console.commands.command import Command
+    from poetry.utils.env import Env
     from tests.conftest import Config
     from tests.types import FixtureDirGetter
 
@@ -59,6 +58,8 @@ class MyCommandPlugin(ApplicationPlugin):
 
 
 class InvalidPlugin:
+    group = "poetry.plugin"
+
     def activate(self, poetry: Poetry, io: IO) -> None:
         io.write_line("Updating version")
         poetry.package.version = Version.parse("9.9.9")
@@ -85,15 +86,10 @@ def pool(repo: Repository) -> RepositoryPool:
 
 
 @pytest.fixture
-def system_env(tmp_path: Path, mocker: MockerFixture) -> Env:
-    env = MockEnv(path=tmp_path, sys_path=[str(tmp_path / "purelib")])
-    mocker.patch.object(EnvManager, "get_system_env", return_value=env)
-    return env
-
-
-@pytest.fixture
-def poetry(fixture_dir: FixtureDirGetter, config: Config) -> Poetry:
-    project_path = fixture_dir("simple_project")
+def poetry(fixture_dir: FixtureDirGetter, config: Config, tmp_path: Path) -> Poetry:
+    # Use a copy because some tests create and remove the project's plugin cache.
+    project_path = tmp_path / "simple_project"
+    shutil.copytree(fixture_dir("simple_project"), project_path)
     poetry = Poetry(
         project_path / "pyproject.toml",
         {},
@@ -121,6 +117,12 @@ def poetry_with_plugins(
 @pytest.fixture()
 def io() -> BufferedIO:
     return BufferedIO()
+
+
+@pytest.fixture(autouse=True)
+def mock_sys_path(mocker: MockerFixture) -> None:
+    sys_path_copy = sys.path.copy()
+    mocker.patch("poetry.plugins.plugin_manager.sys.path", new=sys_path_copy)
 
 
 @pytest.fixture()
@@ -163,7 +165,7 @@ def test_load_plugins_with_invalid_plugin(
 ) -> None:
     manager = manager_factory()
 
-    with pytest.raises(ValueError):
+    with pytest.raises(TypeError):
         manager.load_plugins()
 
 
@@ -194,6 +196,59 @@ def test_add_project_plugin_path(
     } == {"my-application-plugin 1.0"}
 
 
+def test_add_project_plugin_path_addsitedir_called(
+    poetry_with_plugins: Poetry,
+    io: BufferedIO,
+    mocker: MockerFixture,
+) -> None:
+    """Test that addsitedir is called when plugin path exists."""
+    cache = ProjectPluginCache(poetry_with_plugins, io)
+    cache._path.mkdir(parents=True, exist_ok=True)
+
+    mock_addsitedir = mocker.patch("poetry.plugins.plugin_manager.addsitedir")
+
+    PluginManager.add_project_plugin_path(poetry_with_plugins.pyproject_path.parent)
+
+    # sys.path is mocked, so we can check it was modified
+    assert str(cache._path) in sys.path
+    assert sys.path[0] == str(cache._path)
+    mock_addsitedir.assert_called_once_with(str(cache._path))
+
+
+def test_add_project_plugin_path_no_addsitedir_when_path_missing(
+    poetry_with_plugins: Poetry,
+    mocker: MockerFixture,
+) -> None:
+    """Test that addsitedir is not called when plugin path doesn't exist."""
+    cache = ProjectPluginCache(poetry_with_plugins, BufferedIO())
+    # Ensure the plugin path does not exist
+    if cache._path.exists():
+        shutil.rmtree(cache._path)
+
+    mock_addsitedir = mocker.patch("poetry.plugins.plugin_manager.addsitedir")
+    initial_sys_path = sys.path.copy()
+
+    PluginManager.add_project_plugin_path(poetry_with_plugins.pyproject_path.parent)
+
+    assert sys.path == initial_sys_path
+    mock_addsitedir.assert_not_called()
+
+
+def test_add_project_plugin_path_no_pyproject(
+    tmp_path: Path,
+    mocker: MockerFixture,
+) -> None:
+    """Test that no action is taken when pyproject.toml is missing."""
+    mock_addsitedir = mocker.patch("poetry.plugins.plugin_manager.addsitedir")
+    initial_sys_path = sys.path.copy()
+
+    # Call with a directory that has no pyproject.toml
+    PluginManager.add_project_plugin_path(tmp_path)
+
+    assert sys.path == initial_sys_path
+    mock_addsitedir.assert_not_called()
+
+
 def test_ensure_plugins_no_plugins_no_output(poetry: Poetry, io: BufferedIO) -> None:
     PluginManager.ensure_project_plugins(poetry, io)
 
@@ -202,13 +257,22 @@ def test_ensure_plugins_no_plugins_no_output(poetry: Poetry, io: BufferedIO) -> 
     assert io.fetch_error() == ""
 
 
+def test_ensure_plugins_no_plugins_verbose(poetry: Poetry, io: BufferedIO) -> None:
+    PluginManager.ensure_project_plugins(poetry, io, verbose=True)
+
+    assert not (poetry.pyproject_path.parent / ProjectPluginCache.PATH).exists()
+    assert io.fetch_output() == "No project plugins defined.\n\n"
+    assert io.fetch_error() == ""
+
+
+@pytest.mark.parametrize("verbose", [False, True])
 def test_ensure_plugins_no_plugins_existing_cache_is_removed(
-    poetry: Poetry, io: BufferedIO
+    poetry: Poetry, io: BufferedIO, verbose: bool
 ) -> None:
     plugin_path = poetry.pyproject_path.parent / ProjectPluginCache.PATH
     plugin_path.mkdir(parents=True)
 
-    PluginManager.ensure_project_plugins(poetry, io)
+    PluginManager.ensure_project_plugins(poetry, io, verbose=verbose)
 
     assert not plugin_path.exists()
     assert io.fetch_output() == (
@@ -217,15 +281,16 @@ def test_ensure_plugins_no_plugins_existing_cache_is_removed(
     assert io.fetch_error() == ""
 
 
+@pytest.mark.parametrize("verbose", [False, True])
 @pytest.mark.parametrize("debug_out", [False, True])
-def test_ensure_plugins_no_output_if_fresh(
-    poetry_with_plugins: Poetry, io: BufferedIO, debug_out: bool
+def test_ensure_plugins_output_if_fresh(
+    poetry_with_plugins: Poetry, io: BufferedIO, debug_out: bool, verbose: bool
 ) -> None:
     io.set_verbosity(Verbosity.DEBUG if debug_out else Verbosity.NORMAL)
     cache = ProjectPluginCache(poetry_with_plugins, io)
     cache._write_config()
 
-    cache.ensure_plugins()
+    cache.ensure_plugins(verbose=verbose)
 
     assert cache._config_file.exists()
     assert (
@@ -233,14 +298,15 @@ def test_ensure_plugins_no_output_if_fresh(
         and cache._gitignore_file.read_text(encoding="utf-8") == "*"
     )
     assert io.fetch_output() == (
-        "The project's plugin cache is up to date.\n\n" if debug_out else ""
+        "The project's plugin cache is up to date.\n\n" if debug_out or verbose else ""
     )
     assert io.fetch_error() == ""
 
 
+@pytest.mark.parametrize("verbose", [False, True])
 @pytest.mark.parametrize("debug_out", [False, True])
 def test_ensure_plugins_ignore_irrelevant_markers(
-    poetry_with_plugins: Poetry, io: BufferedIO, debug_out: bool
+    poetry_with_plugins: Poetry, io: BufferedIO, debug_out: bool, verbose: bool
 ) -> None:
     io.set_verbosity(Verbosity.DEBUG if debug_out else Verbosity.NORMAL)
     poetry_with_plugins.local_config["requires-plugins"] = {
@@ -248,7 +314,7 @@ def test_ensure_plugins_ignore_irrelevant_markers(
     }
     cache = ProjectPluginCache(poetry_with_plugins, io)
 
-    cache.ensure_plugins()
+    cache.ensure_plugins(verbose=verbose)
 
     assert cache._config_file.exists()
     assert (
@@ -257,7 +323,7 @@ def test_ensure_plugins_ignore_irrelevant_markers(
     )
     assert io.fetch_output() == (
         "No relevant project plugins for Poetry's environment defined.\n\n"
-        if debug_out
+        if debug_out or verbose
         else ""
     )
     assert io.fetch_error() == ""

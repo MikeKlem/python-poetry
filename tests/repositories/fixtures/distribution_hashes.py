@@ -99,6 +99,14 @@ KNOWN_DISTRIBUTION_HASHES = {
         "7592aa158137726d9579e5d4347bd03a88f9fc82e11061303215feaaf000d32c",
         "434114a36f986671d132033e130f26b7",
     ),
+    "demo_metadata_version_24-0.1.0-py2.py3-none-any.whl": DistributionHash(
+        "f0d306c48d665e4a0051c660cc39f5ed7b7d51427050bfbca525e95d9fad2587",
+        "c0cbc2e5f2736a487ff960a8c39defbe",
+    ),
+    "demo_metadata_version_299-0.1.0-py2.py3-none-any.whl": DistributionHash(
+        "9678f9e59454a281bf7780661d719122766111dc9432ad20823ce6569d10edb2",
+        "2eb53ee23408e65de909e20d9575afe3",
+    ),
     "demo_metadata_version_unknown-0.1.0-py2.py3-none-any.whl": DistributionHash(
         "d716cd66546468ec3d4d40f4a4ecc813e3e4c661e155ecbc3a932f47d46d6e05",
         "749f823ff755a2f46bfb5ab25fdf9810",
@@ -150,6 +158,14 @@ KNOWN_DISTRIBUTION_HASHES = {
     "ipython-7.5.0.tar.gz": DistributionHash(
         "cd2a17ac273fea8bf8953118a2d83bad94f592f0db3e83fff9129a1842e36dbe",
         "0e8c1d7c14f309f6cd2dfd4e48e75cb1",
+    ),
+    "isodate-0.7.0-py3-none-any.whl": DistributionHash(
+        "04505f97eb100b66dff1239859e6e04ab913714c453d6ab9591adbf418285847",
+        "1af9e3ee3f5669186356afd2dbe7ce81",
+    ),
+    "isodate-0.7.0.tar.gz": DistributionHash(
+        "167c3615c0bd2e498c9bae7a1aba5863a17e52299aafd89f17a3a091187dca74",
+        "5668b7b7120797f03330363000afc35a",
     ),
     "isort-4.3.4-py2-none-any.whl": DistributionHash(
         "383c39c10b5db83e8d150ac5b84d74bda96e3a1b06a30257f022dcbcd21f54b9",
@@ -214,6 +230,14 @@ KNOWN_DISTRIBUTION_HASHES = {
     "poetry_core-1.5.0.tar.gz": DistributionHash(
         "0ae8d28caf5c12ec1714b16d2e7157ddd52397ea6bfdeba5a9432e449a0184da",
         "3f9b36a7a94cd235bfd5f05794828445",
+    ),
+    "poetry_core-2.1.3-py3-none-any.whl": DistributionHash(
+        "2c704f05016698a54ca1d327f46ce2426d72eaca6ff614132c8477c292266771",
+        "edbd124754fbb14141470a75d415be48",
+    ),
+    "poetry_core-2.1.3.tar.gz": DistributionHash(
+        "0610f27f3e8b688fc7d7bdd2a5d197a755248a85cf4c77e5279b3e6bcfde0677",
+        "e57da2d8bd726c565a04d9183a8c36ed",
     ),
     "py-1.5.3-py2.py3-none-any.whl": DistributionHash(
         "ef4a94f47156178e42ef8f2b131db420e0f4b6aa0b3936b6dbde6ad6487476a5",

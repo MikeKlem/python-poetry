@@ -7,17 +7,21 @@ import uuid
 
 from pathlib import Path
 from typing import TYPE_CHECKING
-from typing import Any
+from typing import NoReturn
 
-import httpretty
 import pytest
 import requests
+import responses
 
 from cleo.io.null_io import NullIO
 from keyring.credentials import SimpleCredential
 
+from poetry.console.exceptions import PoetryRuntimeError
+from poetry.exceptions import PoetryError
 from poetry.utils.authenticator import Authenticator
+from poetry.utils.authenticator import AuthenticatorRepositoryConfig
 from poetry.utils.authenticator import RepositoryCertificateConfig
+from poetry.utils.password_manager import PoetryKeyring
 
 
 if TYPE_CHECKING:
@@ -27,13 +31,14 @@ if TYPE_CHECKING:
 
     from tests.conftest import Config
     from tests.conftest import DummyBackend
+    from tests.types import HttpResponse
 
 
 @pytest.fixture()
-def mock_remote(http: type[httpretty.httpretty]) -> None:
-    http.register_uri(
-        http.GET,
-        re.compile("^https?://foo.bar/(.+?)$"),
+def mock_remote(http: responses.RequestsMock) -> None:
+    http.get(
+        re.compile(r"^https?://(?:[^@]+@)?foo\.bar/(.+?)$"),
+        body="",
     )
 
 
@@ -55,23 +60,48 @@ def mock_config(config: Config, repo: dict[str, dict[str, str]]) -> Config:
 
 
 def test_authenticator_uses_url_provided_credentials(
-    mock_config: Config, mock_remote: None, http: type[httpretty.httpretty]
+    mock_config: Config, mock_remote: None, http: responses.RequestsMock
 ) -> None:
     authenticator = Authenticator(mock_config, NullIO())
     authenticator.request("get", "https://foo001:bar002@foo.bar/files/foo-0.1.0.tar.gz")
 
-    request = http.last_request()
+    request = http.calls[-1].request
     basic_auth = base64.b64encode(b"foo001:bar002").decode()
     assert request.headers["Authorization"] == f"Basic {basic_auth}"
 
 
 def test_authenticator_uses_credentials_from_config_if_not_provided(
-    mock_config: Config, mock_remote: None, http: type[httpretty.httpretty]
+    mock_config: Config, mock_remote: None, http: responses.RequestsMock
 ) -> None:
     authenticator = Authenticator(mock_config, NullIO())
     authenticator.request("get", "https://foo.bar/files/foo-0.1.0.tar.gz")
 
-    request = http.last_request()
+    request = http.calls[-1].request
+    basic_auth = base64.b64encode(b"bar:baz").decode()
+    assert request.headers["Authorization"] == f"Basic {basic_auth}"
+
+
+def test_authenticator_does_not_send_https_credentials_over_http(
+    mock_config: Config,
+    mock_remote: None,
+    http: responses.RequestsMock,
+    with_simple_keyring: None,
+) -> None:
+    authenticator = Authenticator(mock_config, NullIO())
+    authenticator.request("get", "http://foo.bar/files/foo-0.1.0.tar.gz")
+
+    request = http.calls[-1].request
+    assert "Authorization" not in request.headers
+
+
+@pytest.mark.parametrize("repo", [{"foo": {"url": "http://foo.bar/simple/"}}])
+def test_authenticator_sends_http_credentials_over_https(
+    mock_config: Config, mock_remote: None, http: responses.RequestsMock
+) -> None:
+    authenticator = Authenticator(mock_config, NullIO())
+    authenticator.request("get", "https://foo.bar/files/foo-0.1.0.tar.gz")
+
+    request = http.calls[-1].request
     basic_auth = base64.b64encode(b"bar:baz").decode()
     assert request.headers["Authorization"] == f"Basic {basic_auth}"
 
@@ -79,54 +109,65 @@ def test_authenticator_uses_credentials_from_config_if_not_provided(
 def test_authenticator_uses_username_only_credentials(
     mock_config: Config,
     mock_remote: None,
-    http: type[httpretty.httpretty],
+    http: responses.RequestsMock,
     with_simple_keyring: None,
 ) -> None:
     authenticator = Authenticator(mock_config, NullIO())
     authenticator.request("get", "https://foo001@foo.bar/files/foo-0.1.0.tar.gz")
 
-    request = http.last_request()
+    request = http.calls[-1].request
     basic_auth = base64.b64encode(b"foo001:").decode()
     assert request.headers["Authorization"] == f"Basic {basic_auth}"
 
 
 def test_authenticator_ignores_locked_keyring(
     mock_remote: None,
-    http: type[httpretty.httpretty],
+    http: responses.RequestsMock,
     with_locked_keyring: None,
     caplog: LogCaptureFixture,
+    mocker: MockerFixture,
 ) -> None:
     caplog.set_level(logging.DEBUG, logger="poetry.utils.password_manager")
+    spy_get_credential = mocker.spy(PoetryKeyring, "get_credential")
+    spy_get_password = mocker.spy(PoetryKeyring, "get_password")
     authenticator = Authenticator()
     authenticator.request("get", "https://foo.bar/files/foo-0.1.0.tar.gz")
 
-    request = http.last_request()
-    assert request.headers["Authorization"] is None
-    assert "Keyring foo.bar is locked" in caplog.messages
+    request = http.calls[-1].request
+    assert "Authorization" not in request.headers
+    assert "Accessing keyring failed during availability check" in caplog.messages
+    assert "Using keyring backend 'conftest LockedBackend'" in caplog.messages
+    assert spy_get_credential.call_count == spy_get_password.call_count == 0
 
 
 def test_authenticator_ignores_failing_keyring(
     mock_remote: None,
-    http: type[httpretty.httpretty],
+    http: responses.RequestsMock,
     with_erroneous_keyring: None,
     caplog: LogCaptureFixture,
+    mocker: MockerFixture,
 ) -> None:
     caplog.set_level(logging.DEBUG, logger="poetry.utils.password_manager")
+    spy_get_credential = mocker.spy(PoetryKeyring, "get_credential")
+    spy_get_password = mocker.spy(PoetryKeyring, "get_password")
     authenticator = Authenticator()
     authenticator.request("get", "https://foo.bar/files/foo-0.1.0.tar.gz")
 
-    request = http.last_request()
-    assert request.headers["Authorization"] is None
-    assert "Accessing keyring foo.bar failed" in caplog.messages
+    request = http.calls[-1].request
+    assert "Authorization" not in request.headers
+
+    assert "Using keyring backend 'conftest ErroneousBackend'" in caplog.messages
+    assert "Accessing keyring failed during availability check" in caplog.messages
+    assert spy_get_credential.call_count == spy_get_password.call_count == 0
 
 
 def test_authenticator_uses_password_only_credentials(
-    mock_config: Config, mock_remote: None, http: type[httpretty.httpretty]
+    mock_config: Config, mock_remote: None, http: responses.RequestsMock
 ) -> None:
     authenticator = Authenticator(mock_config, NullIO())
     authenticator.request("get", "https://:bar002@foo.bar/files/foo-0.1.0.tar.gz")
 
-    request = http.last_request()
+    request = http.calls[-1].request
     basic_auth = base64.b64encode(b":bar002").decode()
     assert request.headers["Authorization"] == f"Basic {basic_auth}"
 
@@ -135,7 +176,7 @@ def test_authenticator_uses_empty_strings_as_default_password(
     config: Config,
     mock_remote: None,
     repo: dict[str, dict[str, str]],
-    http: type[httpretty.httpretty],
+    http: responses.RequestsMock,
     with_simple_keyring: None,
 ) -> None:
     config.merge(
@@ -148,16 +189,16 @@ def test_authenticator_uses_empty_strings_as_default_password(
     authenticator = Authenticator(config, NullIO())
     authenticator.request("get", "https://foo.bar/files/foo-0.1.0.tar.gz")
 
-    request = http.last_request()
+    request = http.calls[-1].request
     basic_auth = base64.b64encode(b"bar:").decode()
     assert request.headers["Authorization"] == f"Basic {basic_auth}"
 
 
-def test_authenticator_uses_empty_strings_as_default_username(
+def test_authenticator_does_not_ignore_empty_strings_as_default_username(
     config: Config,
     mock_remote: None,
     repo: dict[str, dict[str, str]],
-    http: type[httpretty.httpretty],
+    http: responses.RequestsMock,
 ) -> None:
     config.merge(
         {
@@ -169,7 +210,7 @@ def test_authenticator_uses_empty_strings_as_default_username(
     authenticator = Authenticator(config, NullIO())
     authenticator.request("get", "https://foo.bar/files/foo-0.1.0.tar.gz")
 
-    request = http.last_request()
+    request = http.calls[-1].request
     basic_auth = base64.b64encode(b":bar").decode()
     assert request.headers["Authorization"] == f"Basic {basic_auth}"
 
@@ -178,7 +219,7 @@ def test_authenticator_falls_back_to_keyring_url(
     config: Config,
     mock_remote: None,
     repo: dict[str, dict[str, str]],
-    http: type[httpretty.httpretty],
+    http: responses.RequestsMock,
     with_simple_keyring: None,
     dummy_keyring: DummyBackend,
 ) -> None:
@@ -196,7 +237,7 @@ def test_authenticator_falls_back_to_keyring_url(
     authenticator = Authenticator(config, NullIO())
     authenticator.request("get", "https://foo.bar/files/foo-0.1.0.tar.gz")
 
-    request = http.last_request()
+    request = http.calls[-1].request
     basic_auth = base64.b64encode(b"foo:bar").decode()
     assert request.headers["Authorization"] == f"Basic {basic_auth}"
 
@@ -205,9 +246,10 @@ def test_authenticator_falls_back_to_keyring_netloc(
     config: Config,
     mock_remote: None,
     repo: dict[str, dict[str, str]],
-    http: type[httpretty.httpretty],
+    http: responses.RequestsMock,
     with_simple_keyring: None,
     dummy_keyring: DummyBackend,
+    poetry_keyring: PoetryKeyring,
 ) -> None:
     config.merge(
         {
@@ -223,29 +265,28 @@ def test_authenticator_falls_back_to_keyring_netloc(
     authenticator = Authenticator(config, NullIO())
     authenticator.request("get", "https://foo.bar/files/foo-0.1.0.tar.gz")
 
-    request = http.last_request()
+    request = http.calls[-1].request
     basic_auth = base64.b64encode(b"foo:bar").decode()
     assert request.headers["Authorization"] == f"Basic {basic_auth}"
 
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
 def test_authenticator_request_retries_on_exception(
-    mocker: MockerFixture, config: Config, http: type[httpretty.httpretty]
+    mocker: MockerFixture, config: Config, http: responses.RequestsMock
 ) -> None:
     sleep = mocker.patch("time.sleep")
     sdist_uri = f"https://foo.bar/files/{uuid.uuid4()!s}/foo-0.1.0.tar.gz"
     content = str(uuid.uuid4())
     seen: list[str] = []
 
-    def callback(
-        request: requests.Request, uri: str, response_headers: dict[str, str]
-    ) -> list[int | dict[str, str] | str]:
-        if seen.count(uri) < 2:
-            seen.append(uri)
+    def callback(request: requests.PreparedRequest) -> HttpResponse:
+        assert request.url
+        if seen.count(request.url) < 2:
+            seen.append(request.url)
             raise requests.exceptions.ConnectionError("Disconnected")
-        return [200, response_headers, content]
+        return 200, {}, content
 
-    http.register_uri(httpretty.GET, sdist_uri, body=callback)
+    http.add_callback(responses.GET, sdist_uri, callback=callback)
 
     authenticator = Authenticator(config, NullIO())
     response = authenticator.request("get", sdist_uri)
@@ -255,43 +296,43 @@ def test_authenticator_request_retries_on_exception(
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
 def test_authenticator_request_raises_exception_when_attempts_exhausted(
-    mocker: MockerFixture, config: Config, http: type[httpretty.httpretty]
+    mocker: MockerFixture, config: Config, http: responses.RequestsMock
 ) -> None:
     sleep = mocker.patch("time.sleep")
     sdist_uri = f"https://foo.bar/files/{uuid.uuid4()!s}/foo-0.1.0.tar.gz"
 
-    def callback(*_: Any, **___: Any) -> None:
+    def callback(request: requests.PreparedRequest) -> NoReturn:
         raise requests.exceptions.ConnectionError(str(uuid.uuid4()))
 
-    http.register_uri(httpretty.GET, sdist_uri, body=callback)
+    http.add_callback(responses.GET, sdist_uri, callback=callback)
     authenticator = Authenticator(config, NullIO())
 
-    with pytest.raises(requests.exceptions.ConnectionError):
+    with pytest.raises(PoetryRuntimeError) as e:
         authenticator.request("get", sdist_uri)
 
+    assert str(e.value) == "All attempts to connect to foo.bar failed."
     assert sleep.call_count == 5
 
 
 def test_authenticator_request_respects_retry_header(
     mocker: MockerFixture,
     config: Config,
-    http: type[httpretty.httpretty],
+    http: responses.RequestsMock,
 ) -> None:
     sleep = mocker.patch("time.sleep")
     sdist_uri = f"https://foo.bar/files/{uuid.uuid4()!s}/foo-0.1.0.tar.gz"
     content = str(uuid.uuid4())
     seen: list[str] = []
 
-    def callback(
-        request: requests.Request, uri: str, response_headers: dict[str, str]
-    ) -> list[int | dict[str, str] | str]:
-        if not seen.count(uri):
-            seen.append(uri)
-            return [429, {"Retry-After": "42"}, "Retry later"]
+    def callback(request: requests.PreparedRequest) -> HttpResponse:
+        assert request.url
+        if not seen.count(request.url):
+            seen.append(request.url)
+            return 429, {"Retry-After": "42"}, "Retry later"
 
-        return [200, response_headers, content]
+        return 200, {}, content
 
-    http.register_uri(httpretty.GET, sdist_uri, body=callback)
+    http.add_callback(responses.GET, sdist_uri, callback=callback)
     authenticator = Authenticator(config, NullIO())
 
     response = authenticator.request("get", sdist_uri)
@@ -317,7 +358,7 @@ def test_authenticator_request_respects_retry_header(
 def test_authenticator_request_retries_on_status_code(
     mocker: MockerFixture,
     config: Config,
-    http: type[httpretty.httpretty],
+    http: responses.RequestsMock,
     status: int,
     attempts: int,
 ) -> None:
@@ -325,12 +366,10 @@ def test_authenticator_request_retries_on_status_code(
     sdist_uri = f"https://foo.bar/files/{uuid.uuid4()!s}/foo-0.1.0.tar.gz"
     content = str(uuid.uuid4())
 
-    def callback(
-        request: requests.Request, uri: str, response_headers: dict[str, str]
-    ) -> list[int | dict[str, str] | str]:
-        return [status, response_headers, content]
+    def callback(request: requests.PreparedRequest) -> HttpResponse:
+        return status, {}, content
 
-    http.register_uri(httpretty.GET, sdist_uri, body=callback)
+    http.add_callback(responses.GET, sdist_uri, callback=callback)
     authenticator = Authenticator(config, NullIO())
 
     with pytest.raises(requests.exceptions.HTTPError) as excinfo:
@@ -347,8 +386,8 @@ def test_authenticator_uses_env_provided_credentials(
     config: Config,
     repo: dict[str, dict[str, str]],
     environ: None,
-    mock_remote: type[httpretty.httpretty],
-    http: type[httpretty.httpretty],
+    mock_remote: responses.RequestsMock,
+    http: responses.RequestsMock,
     monkeypatch: MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("POETRY_HTTP_BASIC_FOO_USERNAME", "bar")
@@ -359,7 +398,7 @@ def test_authenticator_uses_env_provided_credentials(
     authenticator = Authenticator(config, NullIO())
     authenticator.request("get", "https://foo.bar/files/foo-0.1.0.tar.gz")
 
-    request = http.last_request()
+    request = http.calls[-1].request
 
     basic_auth = base64.b64encode(b"bar:baz").decode()
     assert request.headers["Authorization"] == f"Basic {basic_auth}"
@@ -376,9 +415,9 @@ def test_authenticator_uses_env_provided_credentials(
 )
 def test_authenticator_uses_certs_from_config_if_not_provided(
     config: Config,
-    mock_remote: type[httpretty.httpretty],
+    mock_remote: responses.RequestsMock,
     mock_config: Config,
-    http: type[httpretty.httpretty],
+    http: responses.RequestsMock,
     mocker: MockerFixture,
     cert: str | None,
     client_cert: str | None,
@@ -410,8 +449,39 @@ def test_authenticator_uses_certs_from_config_if_not_provided(
     assert Path(kwargs["cert"]) == Path(client_cert or configured_client_cert)
 
 
+@pytest.mark.parametrize("verify", [True, False, None])
+def test_authenticator_request_verify_is_respected(
+    config: Config,
+    mock_remote: responses.RequestsMock,
+    mock_config: Config,
+    http: responses.RequestsMock,
+    mocker: MockerFixture,
+    verify: bool | None,
+) -> None:
+    """especially verify=False must not be overridden by configured certificates."""
+    mock_config.merge(
+        {
+            "certificates": {
+                "foo": {"cert": "/path/to/cert", "client-cert": "/path/to/client-cert"}
+            },
+        }
+    )
+
+    authenticator = Authenticator(mock_config, NullIO())
+    url = "https://foo.bar/files/foo-0.1.0.tar.gz"
+    session = authenticator.get_session(url)
+    session_send = mocker.patch.object(session, "send")
+    authenticator.request("get", url, verify=verify)
+    kwargs = session_send.call_args[1]
+
+    if verify is None:
+        assert kwargs["verify"] == str(Path("/path/to/cert"))
+    else:
+        assert kwargs["verify"] is verify
+
+
 def test_authenticator_uses_credentials_from_config_matched_by_url_path(
-    config: Config, mock_remote: None, http: type[httpretty.httpretty]
+    config: Config, mock_remote: None, http: responses.RequestsMock
 ) -> None:
     config.merge(
         {
@@ -429,7 +499,7 @@ def test_authenticator_uses_credentials_from_config_matched_by_url_path(
     authenticator = Authenticator(config, NullIO())
     authenticator.request("get", "https://foo.bar/alpha/files/simple/foo-0.1.0.tar.gz")
 
-    request = http.last_request()
+    request = http.calls[-1].request
 
     basic_auth = base64.b64encode(b"bar:alpha").decode()
     assert request.headers["Authorization"] == f"Basic {basic_auth}"
@@ -437,14 +507,14 @@ def test_authenticator_uses_credentials_from_config_matched_by_url_path(
     # Make request on second repository with the same netloc but different credentials
     authenticator.request("get", "https://foo.bar/beta/files/simple/foo-0.1.0.tar.gz")
 
-    request = http.last_request()
+    request = http.calls[-1].request
 
     basic_auth = base64.b64encode(b"baz:beta").decode()
     assert request.headers["Authorization"] == f"Basic {basic_auth}"
 
 
 def test_authenticator_uses_credentials_from_config_with_at_sign_in_path(
-    config: Config, mock_remote: None, http: type[httpretty.httpretty]
+    config: Config, mock_remote: None, http: responses.RequestsMock
 ) -> None:
     config.merge(
         {
@@ -459,7 +529,7 @@ def test_authenticator_uses_credentials_from_config_with_at_sign_in_path(
     authenticator = Authenticator(config, NullIO())
     authenticator.request("get", "https://foo.bar/beta/files/simple/f@@-0.1.0.tar.gz")
 
-    request = http.last_request()
+    request = http.calls[-1].request
 
     basic_auth = base64.b64encode(b"bar:baz").decode()
     assert request.headers["Authorization"] == f"Basic {basic_auth}"
@@ -468,7 +538,7 @@ def test_authenticator_uses_credentials_from_config_with_at_sign_in_path(
 def test_authenticator_falls_back_to_keyring_url_matched_by_path(
     config: Config,
     mock_remote: None,
-    http: type[httpretty.httpretty],
+    http: responses.RequestsMock,
     with_simple_keyring: None,
     dummy_keyring: DummyBackend,
 ) -> None:
@@ -493,13 +563,13 @@ def test_authenticator_falls_back_to_keyring_url_matched_by_path(
     authenticator = Authenticator(config, NullIO())
 
     authenticator.request("get", "https://foo.bar/alpha/files/simple/foo-0.1.0.tar.gz")
-    request = http.last_request()
+    request = http.calls[-1].request
 
     basic_auth = base64.b64encode(b"foo:bar").decode()
     assert request.headers["Authorization"] == f"Basic {basic_auth}"
 
     authenticator.request("get", "https://foo.bar/beta/files/simple/foo-0.1.0.tar.gz")
-    request = http.last_request()
+    request = http.calls[-1].request
 
     basic_auth = base64.b64encode(b"foo:baz").decode()
     assert request.headers["Authorization"] == f"Basic {basic_auth}"
@@ -508,8 +578,8 @@ def test_authenticator_falls_back_to_keyring_url_matched_by_path(
 def test_authenticator_uses_env_provided_credentials_matched_by_url_path(
     config: Config,
     environ: None,
-    mock_remote: type[httpretty.httpretty],
-    http: type[httpretty.httpretty],
+    mock_remote: responses.RequestsMock,
+    http: responses.RequestsMock,
     monkeypatch: MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("POETRY_HTTP_BASIC_FOO_ALPHA_USERNAME", "bar")
@@ -529,22 +599,155 @@ def test_authenticator_uses_env_provided_credentials_matched_by_url_path(
     authenticator = Authenticator(config, NullIO())
 
     authenticator.request("get", "https://foo.bar/alpha/files/simple/foo-0.1.0.tar.gz")
-    request = http.last_request()
+    request = http.calls[-1].request
 
     basic_auth = base64.b64encode(b"bar:alpha").decode()
     assert request.headers["Authorization"] == f"Basic {basic_auth}"
 
     authenticator.request("get", "https://foo.bar/beta/files/simple/foo-0.1.0.tar.gz")
-    request = http.last_request()
+    request = http.calls[-1].request
 
     basic_auth = base64.b64encode(b"baz:beta").decode()
+    assert request.headers["Authorization"] == f"Basic {basic_auth}"
+
+
+@pytest.mark.parametrize(
+    ("repository_path", "request_path", "expected"),
+    [
+        ("/repo/private", "/repo/private/pkg.whl", (2, True)),
+        ("/repo/private/", "/repo/private/pkg.whl", (2, True)),
+        ("/repo/private", "/repo/private", (2, True)),
+        ("/repo/private", "/repo/private/", (2, True)),
+        # textual prefixes are not path matches
+        ("/repo/private", "/repo/private2/pkg.whl", (1, False)),
+        ("/repo/private", "/repo/private-ns/pkg.whl", (1, False)),
+        ("/repo/private", "/repo/priv/pkg.whl", (1, False)),
+        ("/repo/priv", "/repo/private/pkg.whl", (1, False)),
+        # partially shared paths (e.g. Azure feed GUIDs) still count shared segments
+        ("/org/_packaging/feed/pypi/simple/", "/org/_packaging/GUID/x.whl", (2, False)),
+        ("/simple/", "/files/pkg.whl", (0, False)),
+        ("/", "/files/pkg.whl", (0, True)),
+        ("", "/files/pkg.whl", (0, True)),
+    ],
+)
+def test_repository_config_path_match_key(
+    repository_path: str, request_path: str, expected: tuple[int, bool]
+) -> None:
+    repository = AuthenticatorRepositoryConfig(
+        "repo", f"https://foo.bar{repository_path}"
+    )
+    assert repository.path_match_key(request_path) == expected
+
+
+def test_authenticator_raises_error_for_empty_repository_section_without_url(
+    config: Config,
+) -> None:
+    # Reproducer for #11080: empty [repositories.<name>] section with no url key
+    config.merge({"repositories": {"company-internal": {}}})
+
+    authenticator = Authenticator(config, NullIO())
+    with pytest.raises(PoetryError) as exc_info:
+        _ = authenticator.configured_repositories
+
+    assert str(exc_info.value) == (
+        "The repository 'company-internal' is missing a url. "
+        "Please set it with `poetry config repositories.company-internal <url>`."
+    )
+
+
+def test_authenticator_does_not_cache_partial_repositories_on_missing_url(
+    config: Config,
+) -> None:
+    config.merge(
+        {
+            "repositories": {
+                "first": {"url": "https://first.example.com/simple/"},
+                "broken": {},
+                "last": {"url": "https://last.example.com/simple/"},
+            }
+        }
+    )
+
+    authenticator = Authenticator(config, NullIO())
+    for _ in range(2):
+        with pytest.raises(PoetryError, match="'broken' is missing a url"):
+            _ = authenticator.configured_repositories
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://foo.bar/repo/private/pkg.whl", "private"),
+        ("https://foo.bar/repo/private2/pkg.whl", "private2"),
+        ("https://foo.bar/repo/private-ns/pkg.whl", "private-ns"),
+        # "/repo/private" shares as many characters with this url as "/repo/priv",
+        # but only "/repo/priv" matches on whole path segments
+        ("https://foo.bar/repo/priv/pkg.whl", "priv"),
+        # a repository containing the url beats one merely sharing its segments
+        ("https://foo.bar/repo/priv/sub/pkg.whl", "priv"),
+        # the most specific repository wins for nested paths
+        ("https://foo.bar/repo/priv/deeper/pkg.whl", "deeper"),
+        # credentials stay scoped to the host: urls outside every repository path
+        # fall back to the first configured repository on that host
+        ("https://foo.bar/files/pkg.whl", "private"),
+        ("https://other.host/repo/private/pkg.whl", None),
+    ],
+)
+def test_authenticator_matches_repository_by_whole_path_segments(
+    config: Config, url: str, expected: str | None
+) -> None:
+    # deliberately ordered so that textual prefix matching picks the wrong one
+    config.merge(
+        {
+            "repositories": {
+                "private": {"url": "https://foo.bar/repo/private"},
+                "priv": {"url": "https://foo.bar/repo/priv"},
+                "private2": {"url": "https://foo.bar/repo/private2/"},
+                "private-ns": {"url": "https://foo.bar/repo/private-ns/"},
+                "deeper": {"url": "https://foo.bar/repo/priv/deeper/"},
+            },
+        }
+    )
+
+    authenticator = Authenticator(config, NullIO())
+    repository = authenticator.get_repository_config_for_url(url)
+
+    assert (repository.name if repository else None) == expected
+
+
+def test_authenticator_does_not_send_sibling_repository_credentials(
+    config: Config, mock_remote: None, http: responses.RequestsMock
+) -> None:
+    config.merge(
+        {
+            "repositories": {
+                "private": {"url": "https://foo.bar/repo/private"},
+                "priv": {"url": "https://foo.bar/repo/priv"},
+            },
+            "http-basic": {
+                "private": {"username": "alice", "password": "secret"},
+                "priv": {"username": "bob", "password": "other-secret"},
+            },
+        }
+    )
+
+    authenticator = Authenticator(config, NullIO())
+
+    authenticator.request("get", "https://foo.bar/repo/priv/pkg.whl")
+    request = http.calls[-1].request
+    basic_auth = base64.b64encode(b"bob:other-secret").decode()
+    assert request.headers["Authorization"] == f"Basic {basic_auth}"
+
+    authenticator.request("get", "https://foo.bar/repo/private/pkg.whl")
+    request = http.calls[-1].request
+    basic_auth = base64.b64encode(b"alice:secret").decode()
     assert request.headers["Authorization"] == f"Basic {basic_auth}"
 
 
 def test_authenticator_azure_feed_guid_credentials(
     config: Config,
     mock_remote: None,
-    http: type[httpretty.httpretty],
+    http: responses.RequestsMock,
     with_simple_keyring: None,
     dummy_keyring: DummyBackend,
 ) -> None:
@@ -571,7 +774,7 @@ def test_authenticator_azure_feed_guid_credentials(
         "get",
         "https://foo.bar/org-alpha/_packaging/GUID/pypi/simple/a/1.0.0/a-1.0.0.whl",
     )
-    request = http.last_request()
+    request = http.calls[-1].request
 
     basic_auth = base64.b64encode(b"foo:bar").decode()
     assert request.headers["Authorization"] == f"Basic {basic_auth}"
@@ -580,7 +783,7 @@ def test_authenticator_azure_feed_guid_credentials(
         "get",
         "https://foo.bar/org-beta/_packaging/GUID/pypi/simple/b/1.0.0/a-1.0.0.whl",
     )
-    request = http.last_request()
+    request = http.calls[-1].request
 
     basic_auth = base64.b64encode(b"baz:qux").decode()
     assert request.headers["Authorization"] == f"Basic {basic_auth}"
@@ -589,7 +792,7 @@ def test_authenticator_azure_feed_guid_credentials(
 def test_authenticator_add_repository(
     config: Config,
     mock_remote: None,
-    http: type[httpretty.httpretty],
+    http: responses.RequestsMock,
     with_simple_keyring: None,
     dummy_keyring: DummyBackend,
 ) -> None:
@@ -607,7 +810,7 @@ def test_authenticator_add_repository(
         "get",
         "https://foo.bar/simple/a/1.0.0/a-1.0.0.whl",
     )
-    request = http.last_request()
+    request = http.calls[-1].request
     assert "Authorization" not in request.headers
 
     authenticator.add_repository("source", "https://foo.bar/simple/")
@@ -616,7 +819,7 @@ def test_authenticator_add_repository(
         "get",
         "https://foo.bar/simple/a/1.0.0/a-1.0.0.whl",
     )
-    request = http.last_request()
+    request = http.calls[-1].request
 
     basic_auth = base64.b64encode(b"foo:bar").decode()
     assert request.headers["Authorization"] == f"Basic {basic_auth}"
@@ -625,7 +828,7 @@ def test_authenticator_add_repository(
 def test_authenticator_git_repositories(
     config: Config,
     mock_remote: None,
-    http: type[httpretty.httpretty],
+    http: responses.RequestsMock,
     with_simple_keyring: None,
     dummy_keyring: DummyBackend,
 ) -> None:
@@ -659,6 +862,47 @@ def test_authenticator_git_repositories(
     three = authenticator.get_credentials_for_git_url("https://foo.bar/org/three.git")
     assert not three.username
     assert not three.password
+
+
+@pytest.mark.parametrize(
+    ("repository_url", "git_url", "expect_credentials"),
+    [
+        ("https://foo.bar/org/one.git", "https://foo.bar/org/one.git", True),
+        # same path on another host must not receive the credentials
+        ("https://foo.bar/org/one.git", "https://evil.example/org/one.git", False),
+        ("https://foo.bar/org/one.git", "https://foo.bar:8443/org/one.git", False),
+        ("https://foo.bar/simple/", "https://evil.example/simple/", False),
+        # credentials configured for https must not be sent in the clear
+        ("https://foo.bar/org/one.git", "http://foo.bar/org/one.git", False),
+        ("http://foo.bar/org/one.git", "http://foo.bar/org/one.git", True),
+        ("http://foo.bar/org/one.git", "https://foo.bar/org/one.git", True),
+    ],
+)
+def test_authenticator_git_repositories_match_host_and_scheme(
+    config: Config,
+    mock_remote: None,
+    with_simple_keyring: None,
+    dummy_keyring: DummyBackend,
+    repository_url: str,
+    git_url: str,
+    expect_credentials: bool,
+) -> None:
+    config.merge(
+        {
+            "repositories": {"one": {"url": repository_url}},
+            "http-basic": {"one": {"username": "foo", "password": "bar"}},
+        }
+    )
+
+    authenticator = Authenticator(config, NullIO())
+    credentials = authenticator.get_credentials_for_git_url(git_url)
+
+    if expect_credentials:
+        assert credentials.username == "foo"
+        assert credentials.password == "bar"
+    else:
+        assert not credentials.username
+        assert not credentials.password
 
 
 @pytest.mark.parametrize(

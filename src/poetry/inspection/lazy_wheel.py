@@ -10,11 +10,10 @@ from bisect import bisect_left
 from bisect import bisect_right
 from contextlib import contextmanager
 from tempfile import NamedTemporaryFile
+from typing import IO
 from typing import TYPE_CHECKING
 from typing import Any
-from typing import BinaryIO
 from typing import ClassVar
-from typing import cast
 from urllib.parse import urlparse
 from zipfile import BadZipFile
 from zipfile import ZipFile
@@ -30,10 +29,10 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Iterator
     from types import TracebackType
+    from typing import Self
 
     from packaging.metadata import RawMetadata
     from requests import Session
-    from typing_extensions import Self
 
     from poetry.utils.authenticator import Authenticator
 
@@ -97,7 +96,7 @@ def metadata_from_wheel_url(
     except Exception as e:
         if isinstance(e, LazyWheelUnsupportedError):
             # this is expected when the code handles issues with lazy wheel metadata retrieval correctly
-            raise e
+            raise
 
         logger.debug(
             "There was an unexpected %s when handling lazy wheel metadata retrieval for %s from %s: %s",
@@ -139,8 +138,8 @@ class MergeIntervals:
             right: Index after last overlapping downloaded data
         """
         lslice, rslice = self._left[left:right], self._right[left:right]
-        i = start = min([start] + lslice[:1])
-        end = max([end] + rslice[-1:])
+        i = start = min([start, *lslice[:1]])
+        end = max([end, *rslice[-1:]])
         for j, k in zip(lslice, rslice):
             if j > i:
                 yield i, j - 1
@@ -168,14 +167,14 @@ class MergeIntervals:
         yield from self._merge(start, end, left, right)
 
 
-class ReadOnlyIOWrapper(BinaryIO):
-    """Implement read-side ``BinaryIO`` methods wrapping an inner ``BinaryIO``.
+class ReadOnlyIOWrapper(IO[bytes]):
+    """Implement read-side ``IO[bytes]`` methods wrapping an inner ``IO[bytes]``.
 
     This wrapper is useful because Python currently does not distinguish read-only
     streams at the type level.
     """
 
-    def __init__(self, inner: BinaryIO) -> None:
+    def __init__(self, inner: IO[bytes]) -> None:
         self._file = inner
 
     def __enter__(self) -> Self:
@@ -296,7 +295,8 @@ class LazyFileOverHTTP(ReadOnlyIOWrapper):
         session: Session | Authenticator,
         delete_backing_file: bool = True,
     ) -> None:
-        super().__init__(cast(BinaryIO, NamedTemporaryFile(delete=delete_backing_file)))
+        inner = NamedTemporaryFile(delete=delete_backing_file)  # noqa: SIM115
+        super().__init__(inner)
 
         self._merge_intervals: MergeIntervals | None = None
         self._length: int | None = None
@@ -428,15 +428,20 @@ class LazyFileOverHTTP(ReadOnlyIOWrapper):
         headers["Range"] = f"bytes={start}-{end}"
         logger.debug("streamed bytes request: %s", headers["Range"])
         self._request_count += 1
+
         response = self._session.get(self._url, headers=headers, stream=True)
-        response.raise_for_status()
-        if int(response.headers["Content-Length"]) != (end - start + 1):
-            raise HTTPRangeRequestNotRespectedError(
-                f"server did not respect byte range request: "
-                f"requested {end - start + 1} bytes, got "
-                f"{response.headers['Content-Length']} bytes"
-            )
-        return response
+        try:
+            response.raise_for_status()
+            if int(response.headers["Content-Length"]) != (end - start + 1):
+                raise HTTPRangeRequestNotRespectedError(
+                    f"server did not respect byte range request: "
+                    f"requested {end - start + 1} bytes, got "
+                    f"{response.headers['Content-Length']} bytes"
+                )
+            return response
+        except BaseException:
+            response.close()
+            raise
 
     def _fetch_content_range(self, start: int, end: int) -> Iterator[bytes]:
         """Perform a series of HTTP range requests to cover the specified byte range.
@@ -445,7 +450,8 @@ class LazyFileOverHTTP(ReadOnlyIOWrapper):
         method must *include* the byte indexed at argument ``end`` (so e.g. ``0-1`` is 2
         bytes long, and the range can never be empty).
         """
-        yield from self._stream_response(start, end).iter_content(CONTENT_CHUNK_SIZE)
+        with self._stream_response(start, end) as response:
+            yield from response.iter_content(CONTENT_CHUNK_SIZE)
 
     @contextmanager
     def _stay(self) -> Iterator[None]:
@@ -474,7 +480,7 @@ class LazyFileOverHTTP(ReadOnlyIOWrapper):
                 range_start,
                 range_end,
             ) in self._merge_intervals.minimal_intervals_covering(start, end):
-                self.seek(start)
+                self.seek(range_start)
                 for chunk in self._fetch_content_range(range_start, range_end):
                     self._file.write(chunk)
 
@@ -549,7 +555,7 @@ class LazyWheelOverHTTP(LazyFileOverHTTP):
         else:
             # If we *could* download some file contents, then write them to the end of
             # the file and set up our bisect boundaries by hand.
-            with self._stay():
+            with self._stay(), tail:
                 response_length = int(tail.headers["Content-Length"])
                 assert response_length == min(initial_chunk_size, ret_length)
                 self.seek(-response_length, io.SEEK_END)
@@ -600,36 +606,43 @@ class LazyWheelOverHTTP(LazyFileOverHTTP):
 
         self._request_count += 1
         tail = self._session.get(self._url, headers=headers, stream=True)
-        tail.raise_for_status()
+        try:
+            tail.raise_for_status()
 
-        code = tail.status_code
-        if code != codes.partial_content:
-            # According to
-            # https://developer.mozilla.org/en-US/docs/Web/HTTP/Range_requests,
-            # a 200 OK implies that range requests are not supported,
-            # regardless of the requested size.
-            # However, some servers that support negative range requests also return a
-            # 200 OK if the requested range from the end was larger than the file size.
-            if code == codes.ok:
-                accept_ranges = tail.headers.get("Accept-Ranges", None)
-                content_length = int(tail.headers["Content-Length"])
-                if accept_ranges == "bytes" and content_length <= initial_chunk_size:
-                    return content_length, tail
+            code = tail.status_code
+            if code != codes.partial_content:
+                # According to
+                # https://developer.mozilla.org/en-US/docs/Web/HTTP/Range_requests,
+                # a 200 OK implies that range requests are not supported,
+                # regardless of the requested size.
+                # However, some servers that support negative range requests also return a
+                # 200 OK if the requested range from the end was larger than the file size.
+                if code == codes.ok:
+                    accept_ranges = tail.headers.get("Accept-Ranges", None)
+                    content_length = int(tail.headers["Content-Length"])
+                    if (
+                        accept_ranges == "bytes"
+                        and content_length <= initial_chunk_size
+                    ):
+                        return content_length, tail
 
-            raise HTTPRangeRequestUnsupportedError(
-                f"did not receive partial content: got code {code}"
+                raise HTTPRangeRequestUnsupportedError(
+                    f"did not receive partial content: got code {code}"
+                )
+
+            if "Content-Range" not in tail.headers:
+                raise LazyWheelUnsupportedError(
+                    f"file length cannot be determined for {self._url}, "
+                    f"did not receive content range header from server"
+                )
+
+            file_length = self._parse_full_length_from_content_range(
+                tail.headers["Content-Range"]
             )
-
-        if "Content-Range" not in tail.headers:
-            raise LazyWheelUnsupportedError(
-                f"file length cannot be determined for {self._url}, "
-                f"did not receive content range header from server"
-            )
-
-        file_length = self._parse_full_length_from_content_range(
-            tail.headers["Content-Range"]
-        )
-        return (file_length, tail)
+            return (file_length, tail)
+        except BaseException:
+            tail.close()
+            raise
 
     def _extract_content_length(
         self, initial_chunk_size: int
@@ -683,6 +696,7 @@ class LazyWheelOverHTTP(LazyFileOverHTTP):
         if int(tail.headers["Content-Length"]) > initial_chunk_size or tail.headers.get(
             "Content-Range", ""
         ).startswith("bytes -"):
+            tail.close()
             tail = None
             self._domains_without_negative_range.add(domain)
         return file_length, tail
@@ -702,29 +716,29 @@ class LazyWheelOverHTTP(LazyFileOverHTTP):
         # This may perform further requests if __init__() did not pull in the entire
         # central directory at the end of the file (although _initial_chunk_length()
         # should be set large enough to avoid this).
-        zf = ZipFile(self)
-
-        filename = ""
-        for info in zf.infolist():
+        with ZipFile(self) as zf:
+            filename = ""
+            for info in zf.infolist():
+                if start is None:
+                    if self._metadata_regex.search(info.filename):
+                        filename = info.filename
+                        start = info.header_offset
+                        continue
+                else:
+                    # The last .dist-info/ entry may be before the end of the file if
+                    # the wheel's entries are sorted lexicographically (which is
+                    # unusual).
+                    if not self._metadata_regex.search(info.filename):
+                        end = info.header_offset
+                        break
             if start is None:
-                if self._metadata_regex.search(info.filename):
-                    filename = info.filename
-                    start = info.header_offset
-                    continue
-            else:
-                # The last .dist-info/ entry may be before the end of the file if the
-                # wheel's entries are sorted lexicographically (which is unusual).
-                if not self._metadata_regex.search(info.filename):
-                    end = info.header_offset
-                    break
-        if start is None:
-            raise UnsupportedWheelError(
-                f"no {self._metadata_regex!r} found for {name} in {self.name}"
-            )
-        # If it is the last entry of the zip, then give us everything
-        # until the start of the central directory.
-        if end is None:
-            end = zf.start_dir
+                raise UnsupportedWheelError(
+                    f"no {self._metadata_regex!r} found for {name} in {self.name}"
+                )
+            # If it is the last entry of the zip, then give us everything
+            # until the start of the central directory.
+            if end is None:
+                end = zf.start_dir
         logger.debug(f"fetch {filename}")
         self._ensure_downloaded(start, end)
         logger.debug("done prefetching METADATA for %s", name)

@@ -5,12 +5,13 @@ import json
 import logging
 import shutil
 import sys
+import tomllib
 
 from functools import cached_property
+from importlib import metadata
 from pathlib import Path
+from site import addsitedir
 from typing import TYPE_CHECKING
-
-import tomlkit
 
 from poetry.core.packages.project_package import ProjectPackage
 
@@ -19,11 +20,8 @@ from poetry.installation import Installer
 from poetry.packages import Locker
 from poetry.plugins.application_plugin import ApplicationPlugin
 from poetry.plugins.plugin import Plugin
-from poetry.repositories import Repository
 from poetry.repositories.installed_repository import InstalledRepository
 from poetry.toml import TOMLFile
-from poetry.utils._compat import metadata
-from poetry.utils._compat import tomllib
 from poetry.utils.env import Env
 from poetry.utils.env import EnvManager
 
@@ -63,11 +61,16 @@ class PluginManager:
 
         plugin_path = pyproject_toml.parent / ProjectPluginCache.PATH
         if plugin_path.exists():
+            # insert at the beginning to allow overriding dependencies
             EnvManager.get_system_env(naive=True).sys_path.insert(0, str(plugin_path))
+            # process .pth files (among other things)
+            addsitedir(str(plugin_path))
 
     @classmethod
-    def ensure_project_plugins(cls, poetry: Poetry, io: IO) -> None:
-        ProjectPluginCache(poetry, io).ensure_plugins()
+    def ensure_project_plugins(
+        cls, poetry: Poetry, io: IO, *, verbose: bool = False
+    ) -> None:
+        ProjectPluginCache(poetry, io).ensure_plugins(verbose=verbose)
 
     def load_plugins(self) -> None:
         plugin_entrypoints = self.get_plugin_entry_points()
@@ -84,7 +87,7 @@ class PluginManager:
 
     def _add_plugin(self, plugin: Plugin) -> None:
         if not isinstance(plugin, (Plugin, ApplicationPlugin)):
-            raise ValueError(
+            raise TypeError(
                 "The Poetry plugin must be an instance of Plugin or ApplicationPlugin"
             )
 
@@ -96,7 +99,7 @@ class PluginManager:
         plugin = ep.load()
 
         if not issubclass(plugin, (Plugin, ApplicationPlugin)):
-            raise ValueError(
+            raise TypeError(
                 "The Poetry plugin must be an instance of Plugin or ApplicationPlugin"
             )
 
@@ -129,8 +132,13 @@ class ProjectPluginCache:
             ).hexdigest(),
         }
 
-    def ensure_plugins(self) -> None:
+    def ensure_plugins(self, *, verbose: bool = False) -> None:
+        """
+        :param verbose: Whether to output a message even if there is nothing to do.
+        """
         from poetry.factory import Factory
+
+        verbose = verbose or self._io.is_debug()
 
         # parse project plugins
         plugins = []
@@ -149,10 +157,13 @@ class ProjectPluginCache:
                 )
                 self._io.write_line("")
                 shutil.rmtree(self._path)
+            elif verbose:
+                self._io.write_line("No project plugins defined.")
+                self._io.write_line("")
             return
 
         if self._is_fresh():
-            if self._io.is_debug():
+            if verbose:
                 self._io.write_line("The project's plugin cache is up to date.")
                 self._io.write_line("")
             return
@@ -180,7 +191,7 @@ class ProjectPluginCache:
             if plugin.marker.validate(poetry_env.marker_env)
         }
         if not relevant_plugins:
-            if self._io.is_debug():
+            if verbose:
                 self._io.write_line(
                     "No relevant project plugins for Poetry's environment defined."
                 )
@@ -262,20 +273,19 @@ class ProjectPluginCache:
         self,
         plugins: Sequence[Dependency],
         poetry_env: Env,
-        locked_packages: Sequence[Package],
+        installed_packages: Sequence[Package],
     ) -> None:
         project = ProjectPackage(name="poetry-project-instance", version="0")
         project.python_versions = ".".join(str(v) for v in poetry_env.version_info[:3])
         # consider all packages in Poetry's environment pinned
-        for package in locked_packages:
+        for package in installed_packages:
             project.add_dependency(package.to_dependency())
         # add missing plugin dependencies
         for dependency in plugins:
             project.add_dependency(dependency)
 
         # force new package to be installed in the project cache instead of Poetry's env
-        poetry_env.paths["platlib"] = str(self._path)
-        poetry_env.paths["purelib"] = str(self._path)
+        poetry_env.set_paths(purelib=self._path, platlib=self._path)
 
         self._ensure_cache_directory()
 
@@ -286,9 +296,7 @@ class ProjectPluginCache:
             Locker(self._path / "poetry.lock", {}),
             self._poetry.pool,
             self._poetry.config,
-            # Build installed repository from locked packages so that plugins
-            # that may be overwritten are not included.
-            Repository("poetry-repo", locked_packages),
+            InstalledRepository(installed_packages),
         )
         installer.update(True)
 
@@ -298,12 +306,7 @@ class ProjectPluginCache:
     def _write_config(self) -> None:
         self._ensure_cache_directory()
 
-        document = tomlkit.document()
-
-        for key, value in self._config.items():
-            document[key] = value
-
-        TOMLFile(self._config_file).write(data=document)
+        TOMLFile(self._config_file).write(data=self._config)
 
     def _ensure_cache_directory(self) -> None:
         if self._path.exists():

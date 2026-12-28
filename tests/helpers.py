@@ -5,12 +5,19 @@ import os
 import re
 import shutil
 
+from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+import keyring
 
 from poetry.core.packages.package import Package
 from poetry.core.packages.utils.link import Link
 from poetry.core.vcs.git import ParsedUrl
+from poetry.core.version.markers import AtomicMarkerUnion
+from poetry.core.version.markers import AtomicMultiMarker
+from poetry.core.version.markers import MarkerUnion
+from poetry.core.version.markers import MultiMarker
 
 from poetry.config.config import Config
 from poetry.console.application import Application
@@ -19,25 +26,28 @@ from poetry.installation.executor import Executor
 from poetry.packages import Locker
 from poetry.repositories import Repository
 from poetry.repositories.exceptions import PackageNotFoundError
-from poetry.utils._compat import metadata
+from poetry.utils.password_manager import PoetryKeyring
 
 
 if TYPE_CHECKING:
+    from collections.abc import Hashable
     from collections.abc import Iterator
     from collections.abc import Mapping
     from typing import Any
 
-    import httpretty
+    import responses
 
-    from httpretty.core import HTTPrettyRequest
+    from keyring.backend import KeyringBackend
     from poetry.core.constraints.version import Version
     from poetry.core.packages.dependency import Dependency
+    from poetry.core.version.markers import BaseMarker
     from pytest_mock import MockerFixture
-    from tomlkit.toml_document import TOMLDocument
+    from requests import PreparedRequest
+    from tomlrt import Document
 
     from poetry.installation.operations.operation import Operation
     from poetry.poetry import Poetry
-    from tests.types import HTTPrettyResponse
+    from tests.types import HttpResponse
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures"
 FIXTURE_PATH_INSTALLATION = Path(__file__).parent / "installation" / "fixtures"
@@ -73,6 +83,26 @@ def get_dependency(
     constraint["allow-prereleases"] = allows_prereleases
 
     return Factory.create_dependency(name, constraint or "*", groups=groups)
+
+
+def get_marker_structure(marker: BaseMarker) -> Hashable:
+    """Get a representation of the marker that ignores the order of operands."""
+    if isinstance(marker, (AtomicMultiMarker, AtomicMarkerUnion)):
+        marker = marker.expand()
+
+    if not isinstance(marker, (MultiMarker, MarkerUnion)):
+        return marker
+
+    # Expanding a nested atomic marker may result in an operand of the same type
+    # as the marker itself. Thus, we have to flatten such operands.
+    operands: set[Hashable] = set()
+    for operand in marker.markers:
+        structure = get_marker_structure(operand)
+        if isinstance(structure, tuple) and structure[0] is type(marker):
+            operands |= structure[1]
+        else:
+            operands.add(structure)
+    return type(marker), frozenset(operands)
 
 
 def copy_path(source: Path, dest: Path) -> None:
@@ -122,6 +152,9 @@ def mock_clone(
 
 
 class TestExecutor(Executor):
+    # class name begins 'Test': tell pytest that it does not contain testcases.
+    __test__ = False
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
 
@@ -171,11 +204,11 @@ class PoetryTestApplication(Application):
         self._poetry.set_pool(poetry.pool)
         self._poetry.set_config(poetry.config)
         self._poetry.set_locker(
-            TestLocker(poetry.locker.lock, self._poetry.pyproject.data)
+            DummyLocker(poetry.locker.lock, self._poetry.pyproject.data)
         )
 
 
-class TestLocker(Locker):
+class DummyLocker(Locker):
     # class name begins 'Test': tell pytest that it does not contain testcases.
     __test__ = False
 
@@ -190,7 +223,7 @@ class TestLocker(Locker):
     def is_locked(self) -> bool:
         return self._locked
 
-    def locked(self, is_locked: bool = True) -> TestLocker:
+    def locked(self, is_locked: bool = True) -> DummyLocker:
         self._locked = is_locked
 
         return self
@@ -203,7 +236,7 @@ class TestLocker(Locker):
     def is_fresh(self) -> bool:
         return True
 
-    def _write_lock_data(self, data: TOMLDocument) -> None:
+    def _write_lock_data(self, data: Document) -> None:
         if self._write:
             super()._write_lock_data(data)
             self._locked = True
@@ -212,7 +245,7 @@ class TestLocker(Locker):
         self._lock_data = data
 
 
-class TestRepository(Repository):
+class DummyRepository(Repository):
     def find_packages(self, dependency: Dependency) -> list[Package]:
         packages = super().find_packages(dependency)
         if len(packages) == 0:
@@ -251,14 +284,14 @@ def make_entry_point_from_plugin(
     name: str, cls: type[Any], dist: metadata.Distribution | None = None
 ) -> metadata.EntryPoint:
     group: str | None = getattr(cls, "group", None)
-    ep = metadata.EntryPoint(
+    ep: metadata.EntryPoint = metadata.EntryPoint(
         name=name,
         group=group,  # type: ignore[arg-type]
         value=f"{cls.__module__}:{cls.__name__}",
     )
 
     if dist:
-        ep = ep._for(dist)  # type: ignore[attr-defined,no-untyped-call]
+        ep = ep._for(dist)  # type: ignore[attr-defined]
         return ep
 
     return ep
@@ -270,10 +303,15 @@ def mock_metadata_entry_points(
     name: str = "my-plugin",
     dist: metadata.Distribution | None = None,
 ) -> None:
+    def patched_entry_points(*args: Any, **kwargs: Any) -> list[metadata.EntryPoint]:
+        if "group" in kwargs and kwargs["group"] != getattr(cls, "group", None):
+            return []
+        return [make_entry_point_from_plugin(name, cls, dist)]
+
     mocker.patch.object(
         metadata,
         "entry_points",
-        return_value=[make_entry_point_from_plugin(name, cls, dist)],
+        side_effect=patched_entry_points,
     )
 
 
@@ -308,24 +346,22 @@ def flatten_dict(obj: Mapping[str, Any], delimiter: str = ".") -> Mapping[str, A
 
 
 def http_setup_redirect(
-    http: type[httpretty.httpretty], *methods: str, status_code: int = 301
+    http: responses.RequestsMock, *methods: str, status_code: int = 301
 ) -> None:
-    redirect_uri_regex = re.compile("^(?P<protocol>https?)://redirect.(?P<uri>.*)$")
+    redirect_uri_regex = re.compile(r"^(?P<protocol>https?)://redirect\.(?P<uri>.*)$")
 
-    def redirect_request_callback(
-        request: HTTPrettyRequest, uri: str, headers: dict[str, Any]
-    ) -> HTTPrettyResponse:
-        redirect_uri_match = redirect_uri_regex.match(uri)
+    def redirect_request_callback(request: PreparedRequest) -> HttpResponse:
+        assert request.url
+        redirect_uri_match = redirect_uri_regex.match(request.url)
         assert redirect_uri_match is not None
         redirect_uri = f"{redirect_uri_match.group('protocol')}://{redirect_uri_match.group('uri')}"
         return status_code, {"Location": redirect_uri}, b""
 
     for method in methods:
-        http.register_uri(
+        http.add_callback(
             method,
             redirect_uri_regex,
-            status=status_code,
-            body=redirect_request_callback,
+            callback=redirect_request_callback,
         )
 
 
@@ -353,3 +389,15 @@ def with_working_directory(source: Path, target: Path | None = None) -> Iterator
 
     with switch_working_directory(target or source, remove=use_copy) as path:
         yield path
+
+
+def set_keyring_backend(backend: KeyringBackend) -> None:
+    """Clears availability cache and sets the specified keyring backend."""
+    PoetryKeyring.is_available.cache_clear()
+    keyring.set_keyring(backend)
+
+
+def pbs_installer_supported_arch(architecture: str) -> bool:
+    # Based on pbs_installer._versions and pbs_installer._utils.ARCH_MAPPING
+    supported_archs = ["arm64", "aarch64", "amd64", "x86_64", "i686", "x86"]
+    return architecture.lower() in supported_archs

@@ -1,32 +1,32 @@
 from __future__ import annotations
 
+import re
+
 from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import ClassVar
-from typing import Union
 
 from cleo.helpers import option
 from packaging.utils import canonicalize_name
-from tomlkit import inline_table
+from tomlrt import Table
 
 from poetry.console.commands.command import Command
 from poetry.console.commands.env_command import EnvCommand
 from poetry.utils.dependency_specification import RequirementsParser
-from poetry.utils.env.python_manager import Python
+from poetry.utils.env.python import Python
 
 
 if TYPE_CHECKING:
     from cleo.io.inputs.option import Option
     from packaging.utils import NormalizedName
     from poetry.core.packages.package import Package
-    from tomlkit.items import InlineTable
 
     from poetry.repositories import RepositoryPool
 
-Requirements = dict[str, Union[str, Mapping[str, Any]]]
+Requirements = dict[str, str | Mapping[str, Any]]
 
 
 class InitCommand(Command):
@@ -74,12 +74,10 @@ The <c1>init</c1> command creates a basic <comment>pyproject.toml</> file in the
 
         project_path = Path.cwd()
 
-        if self.io.input.option("directory"):
-            project_path = Path(self.io.input.option("directory"))
+        if self.io.input.option("project"):
+            project_path = Path(self.io.input.option("project"))
             if not project_path.exists() or not project_path.is_dir():
-                self.line_error(
-                    "<error>The --directory path is not a directory.</error>"
-                )
+                self.line_error("<error>The --project path is not a directory.</error>")
                 return 1
 
         return self._init_pyproject(project_path=project_path)
@@ -90,6 +88,7 @@ The <c1>init</c1> command creates a basic <comment>pyproject.toml</> file in the
         allow_interactive: bool = True,
         layout_name: str = "standard",
         readme_format: str = "md",
+        allow_layout_creation_on_empty: bool = False,
     ) -> int:
         from poetry.core.vcs.git import GitConfig
 
@@ -128,7 +127,7 @@ The <c1>init</c1> command creates a basic <comment>pyproject.toml</> file in the
 
         name = self.option("name")
         if not name:
-            name = project_path.name.lower()
+            name = self._sanitize_package_name(project_path.name)
 
             if is_interactive:
                 question = self.create_question(
@@ -245,19 +244,26 @@ The <c1>init</c1> command creates a basic <comment>pyproject.toml</> file in the
             dev_dependencies=dev_requirements,
         )
 
-        create_layout = not project_path.exists()
+        create_layout = not project_path.exists() or (
+            allow_layout_creation_on_empty and not any(project_path.iterdir())
+        )
 
         if create_layout:
             layout_.create(project_path, with_pyproject=False)
 
-        content = layout_.generate_project_content()
-        for section, item in content.items():
-            pyproject.data.append(section, item)
+        content = layout_.generate_project_content(project_path)
+        for section, value in content.items():
+            if section == "tool":
+                # Preserve existing entries in the shared [tool] namespace.
+                for tool_name, tool_config in value.items():
+                    pyproject.data.install(("tool", tool_name), tool_config)
+            else:
+                pyproject.data[section] = value
 
         if is_interactive:
             self.line("<info>Generated file</info>")
             self.line("")
-            self.line(pyproject.data.as_string().replace("\r\n", "\n"))
+            self.line(pyproject.data.render().replace("\r\n", "\n"))
             self.line("")
 
         if is_interactive and not self.confirm("Do you confirm generation?", True):
@@ -303,7 +309,7 @@ The <c1>init</c1> command creates a basic <comment>pyproject.toml</> file in the
     def _determine_requirements(
         self,
         requires: list[str],
-        allow_prereleases: bool = False,
+        allow_prereleases: bool | None = None,
         source: str | None = None,
         is_interactive: bool | None = None,
     ) -> list[dict[str, Any]]:
@@ -380,7 +386,7 @@ The <c1>init</c1> command creates a basic <comment>pyproject.toml</> file in the
                         "(or leave blank to use the latest version):"
                     )
                     question.set_max_attempts(3)
-                    question.set_validator(lambda x: (x or "").strip() or None)
+                    question.set_validator(self._validate_version_constraint)
 
                     package_constraint = self.ask(question)
 
@@ -440,7 +446,7 @@ The <c1>init</c1> command creates a basic <comment>pyproject.toml</> file in the
         self,
         name: str,
         required_version: str | None = None,
-        allow_prereleases: bool = False,
+        allow_prereleases: bool | None = None,
         source: str | None = None,
     ) -> tuple[str, str]:
         from poetry.version.version_selector import VersionSelector
@@ -472,23 +478,46 @@ The <c1>init</c1> command creates a basic <comment>pyproject.toml</> file in the
             env=self.env if isinstance(self, EnvCommand) else None,
             cwd=cwd,
         )
-        return [parser.parse(requirement) for requirement in requirements]
+        return [
+            parser.parse(re.sub(r"@\s*latest$", "", requirement, flags=re.IGNORECASE))
+            for requirement in requirements
+        ]
 
     def _format_requirements(self, requirements: list[dict[str, str]]) -> Requirements:
         requires: Requirements = {}
         for requirement in requirements:
             name = requirement.pop("name")
-            constraint: str | InlineTable
+            constraint: str | Table
             if "version" in requirement and len(requirement) == 1:
                 constraint = requirement["version"]
             else:
-                constraint = inline_table()
-                constraint.trivia.trail = "\n"
-                constraint.update(requirement)
+                constraint = Table.inline(requirement)
 
             requires[name] = constraint
 
         return requires
+
+    @staticmethod
+    def _sanitize_package_name(name: str) -> str:
+        """Turn an arbitrary string (e.g. a directory name) into a name that
+        conforms to the PyPA name format.
+        https://packaging.python.org/en/latest/specifications/name-normalization/#name-format
+
+        Characters outside the format are replaced with a hyphen and the result
+        is canonicalized, so ``My_Package.Name`` gives ``my-package-name``.
+        A canonical name is the least error-prone default; it can still be
+        edited in pyproject.toml.
+
+        A directory name that holds no ASCII alphanumerics at all (say a
+        non-Latin script) sanitizes to an empty string, which is not a usable
+        default. Fall back to the lowercased directory name in that case, which
+        is what this used to do for every directory: a name in a non-Latin
+        script is kept rather than replaced with a placeholder.
+        """
+        replaced = re.sub(r"[^A-Za-z0-9._-]+", "-", name)
+        sanitized = replaced.strip("-._")
+
+        return canonicalize_name(sanitized) if sanitized else name.lower()
 
     @staticmethod
     def _validate_author(author: str, default: str) -> str | None:
@@ -515,6 +544,21 @@ The <c1>init</c1> command creates a basic <comment>pyproject.toml</> file in the
             raise ValueError("Invalid package definition.")
 
         return package
+
+    @staticmethod
+    def _validate_version_constraint(constraint: str | None) -> str | None:
+        from poetry.core.constraints.version import parse_constraint
+
+        constraint = (constraint or "").strip()
+        if not constraint:
+            return None
+
+        try:
+            parse_constraint(constraint)
+        except ValueError as e:
+            raise ValueError(f"Invalid version constraint: {constraint}") from e
+
+        return constraint
 
     def _get_pool(self) -> RepositoryPool:
         from poetry.config.config import Config

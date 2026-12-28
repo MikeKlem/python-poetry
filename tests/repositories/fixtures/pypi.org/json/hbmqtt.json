@@ -1,5 +1,4 @@
 {
-  "alternate-locations": [],
   "files": [
     {
       "core-metadata": false,
@@ -47,9 +46,12 @@
   ],
   "meta": {
     "_last-serial": 0,
-    "api-version": "1.3"
+    "api-version": "1.4"
   },
   "name": "hbmqtt",
+  "project-status": {
+    "status": "active"
+  },
   "versions": [
     "0.9.6"
   ]
